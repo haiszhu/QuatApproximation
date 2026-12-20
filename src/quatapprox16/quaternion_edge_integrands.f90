@@ -809,15 +809,18 @@ contains
   end subroutine
 
   ! DLPn has four moment sets per target. Keep the NEON scratch local to
-  ! one batch and return three consecutive blocks of m rows for contraction.
+  ! one batch. The three gradient blocks and optional scalar block can
+  ! occupy disjoint rows of the same (4*m,136,4) contraction buffer.
   subroutine qa16_lap3ddlpn_edge_translate_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, w1, w3, w5, &
-                                              omega, gradomega, moments, f0_weights, ssq_id, ssq_weights, ssq_linear)
+                                              omega, gradomega, moments, f0_weights, ssq_id, ssq_weights, &
+                                              ssq_linear, scalar_moments)
     use qa16_arm_mod, only: qa16_arm_dlpn_backward
     use local_expansion_translation_mod, only: qa16_omegasdlp_r64
     integer(int64), intent(in) :: m, nbd
     real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
     real(real64), intent(in) :: w1(nbd,m), w3(nbd,m), w5(nbd,m), omega(m), gradomega(3,m)
-    real(real64), intent(out) :: moments(3*m,136,4)
+    real(real64), intent(out) :: moments(:,:,:)                 ! (3*m,136,4)
+    real(real64), intent(out), optional :: scalar_moments(:,:,:) ! (m,136,4)
     real(real64), intent(in), optional :: f0_weights(nbd,3,3,m)
     integer(int64), intent(in), optional :: ssq_id(3,m)
     real(real64), intent(in), optional :: ssq_weights(nbd/3,3,0:3,*), ssq_linear(3,3,m)
@@ -862,6 +865,11 @@ contains
         do c=1,3
           moments((c-1)*m+first:(c-1)*m+last,:,:)=local_moments(:,:,:,c)
         end do
+        if (present(scalar_moments)) then
+          ! T^T I_0 uses the same SSQ-corrected moments as the derivative terms.
+          call qa16_omegasdlp_r64(nt,tx(:,first:last),ialpha(:,:,0,:),local_moments)
+          scalar_moments(first:last,:,:)=local_moments(:,:,:,1)
+        end if
       end block
     end do
   end subroutine
