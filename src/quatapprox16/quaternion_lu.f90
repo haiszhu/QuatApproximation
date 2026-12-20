@@ -2,7 +2,7 @@ module quaternion_lu_mod
   use, intrinsic :: iso_fortran_env, only: real64, int32
 #ifdef QUATAPPROX16_APPLE_ARM64
   use qa16_arm_mod, only: qa16_arm_sme_available, qa16_arm_quaternion_factor, qa16_arm_quaternion_solve_adjoint, &
-       qa16_arm_quaternion_solve
+       qa16_arm_quaternion_solve, qa16_arm_quaternion_leaf, qa16_arm_pack_pair
 #endif
 #ifdef QUATAPPROX16_LINUX_X86
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
@@ -217,17 +217,22 @@ contains
   ! P*A=L*U: solve A*x=rhs for nrhs right-hand sides rhs(r,:,:), quaternion
   ! components along the last dimension. With A=Q^H as qa16_lap3ddlp_fit_r64
   ! factors it, this is the transpose of the fit's real system md*x=f, RRQ's
-  ! MD'\Oadd for the rows of all targets at once. A block of unknowns is
-  ! solved with the products written out (multiply), the innermost loops over
-  ! the right-hand sides; sixteen real dgemm products then take the block out
-  ! of the remaining unknowns, as in quaternion_factor's trailing update.
+  ! MD'\Oadd for the rows of all targets at once. The portable solver uses
+  ! sixteen real products per block update. Apple NEON recursively splits the
+  ! triangular systems and uses eight products for the larger updates.
   subroutine quaternion_solve(n,nrhs,lu,pivots,rhs)
     integer, intent(in) :: n, nrhs, pivots(n)
     real(real64), intent(in) :: lu(n,n,4)
     real(real64), intent(inout) :: rhs(nrhs,n,4)
     real(real64), allocatable :: value(:,:)
+#ifdef QUATAPPROX16_APPLE_ARM64
+    integer, parameter :: leaf_size=8, vr16_leaf_size=20, eight_product_width=16
+    integer :: i, c, ld
+    real(real64), allocatable :: lu_blocks(:,:,:), rhs_blocks(:,:,:), half_products(:,:,:)
+#else
     real(real64) :: q(4), scaled_pivot(4)
     integer :: i, j, c, pivot_exponent, first, last, width, left, right
+#endif
 #ifdef QUATAPPROX16_LINUX_X86
     real(real64), allocatable :: inverse(:,:)
 #endif
@@ -237,6 +242,7 @@ contains
       call qa16_arm_quaternion_solve(n,nrhs,lu,pivots,rhs)
       return
     end if
+    if (n<=0 .or. nrhs<=0) return
 #endif
 #ifdef QUATAPPROX16_LINUX_X86
     if (nrhs >= 4 .and. qa16_x86_available() /= 0) then
@@ -259,6 +265,17 @@ contains
         rhs(:,pivots(i),c)=value(:,1)
       end do
     end do
+#ifdef QUATAPPROX16_APPLE_ARM64
+    ! Rounding the split to four rows leaves either half at most n/2+2 rows.
+    ! Both triangular passes and all recursion levels share the same buffers.
+    ld=n/2+2
+    ! For small systems pass an allocated, zero-width workspace.
+    if (ld<eight_product_width) ld=0
+    ! P1 and P2 reuse the first slot while their paired results wait in slots 2 and 3.
+    allocate(lu_blocks(ld,ld,3),rhs_blocks(nrhs,ld,3),half_products(nrhs,ld,4))
+    call solve_triangle(nrhs,value,n,rhs,1,n,.true.)
+    call solve_triangle(nrhs,value,n,rhs,1,n,.false.)
+#else
     ! Unit lower triangle, top to bottom.
     do first=1,n,default_block_size
       last=min(first+default_block_size-1,n)
@@ -315,6 +332,158 @@ contains
         end do
       end do
     end do
-  end subroutine
+#endif
+
+#ifdef QUATAPPROX16_APPLE_ARM64
+  contains
+
+    ! Explicit shapes let the compiler vectorize across right-hand sides.
+    recursive subroutine solve_triangle(nrhs,value,n,rhs,lo,hi,lower)
+      integer, intent(in) :: nrhs, n, lo, hi
+      real(real64), intent(inout) :: value(nrhs,4), rhs(nrhs,n,4)
+      logical, intent(in) :: lower
+      integer :: mid, first, last, stride, row, j, pivot_exponent
+      real(real64) :: q(4), scaled_pivot(4)
+
+      ! The 136-mode VR16 solve splits into 16- and 20-row diagonal blocks.
+      ! Fuse each block with its internal updates across eight RHS at a time.
+      if (n==136 .and. nrhs==136 .and. hi-lo+1<=vr16_leaf_size) then
+        if (lower) then
+          call qa16_arm_quaternion_leaf(lo-1,hi,lu,rhs)
+        else
+          block
+            real(real64) :: inverse(4,vr16_leaf_size)
+            do row=lo,hi
+              pivot_exponent=exponent(maxval(abs(lu(row,row,:))))
+              scaled_pivot=scale(lu(row,row,:),-pivot_exponent)
+              inverse(:,row-lo+1)=scale(conjugate(scaled_pivot)/sum(scaled_pivot*scaled_pivot),-pivot_exponent)
+            end do
+            call qa16_arm_quaternion_leaf(lo-1,hi,lu,rhs,inverse)
+          end block
+        end if
+        return
+      end if
+
+      if (hi-lo+1>leaf_size) then
+        mid=lo-1+4*((hi-lo+1+4)/8)
+        if (lower) then
+          call solve_triangle(nrhs,value,n,rhs,lo,mid,.true.)
+          call update_block(n,nrhs,ld,rhs,half_products,lo,mid-lo+1,mid+1,hi-mid)
+          call solve_triangle(nrhs,value,n,rhs,mid+1,hi,.true.)
+        else
+          call solve_triangle(nrhs,value,n,rhs,mid+1,hi,.false.)
+          call update_block(n,nrhs,ld,rhs,half_products,mid+1,hi-mid,lo,mid-lo+1)
+          call solve_triangle(nrhs,value,n,rhs,lo,mid,.false.)
+        end if
+        return
+      end if
+
+      ! Unit lower leaves run forward. Upper leaves run backward and divide
+      ! on the left by the diagonal pivot after subtracting the solved rows.
+      if (lower) then
+        first=lo+1
+        last=hi
+        stride=1
+      else
+        first=hi
+        last=lo
+        stride=-1
+      end if
+      do row=first,last,stride
+        value=rhs(:,row,:)
+        do j=merge(lo,row+1,lower),merge(row-1,hi,lower)
+          q=lu(row,j,:)
+          value(:,1)=value(:,1)-q(1)*rhs(:,j,1)+q(2)*rhs(:,j,2)+q(3)*rhs(:,j,3)+q(4)*rhs(:,j,4)
+          value(:,2)=value(:,2)-q(1)*rhs(:,j,2)-q(2)*rhs(:,j,1)-q(3)*rhs(:,j,4)+q(4)*rhs(:,j,3)
+          value(:,3)=value(:,3)-q(1)*rhs(:,j,3)+q(2)*rhs(:,j,4)-q(3)*rhs(:,j,1)-q(4)*rhs(:,j,2)
+          value(:,4)=value(:,4)-q(1)*rhs(:,j,4)-q(2)*rhs(:,j,3)+q(3)*rhs(:,j,2)-q(4)*rhs(:,j,1)
+        end do
+        if (lower) then
+          rhs(:,row,:)=value
+        else
+          pivot_exponent=exponent(maxval(abs(lu(row,row,:))))
+          scaled_pivot=scale(lu(row,row,:),-pivot_exponent)
+          q=scale(conjugate(scaled_pivot)/sum(scaled_pivot*scaled_pivot),-pivot_exponent)
+          rhs(:,row,1)=q(1)*value(:,1)-q(2)*value(:,2)-q(3)*value(:,3)-q(4)*value(:,4)
+          rhs(:,row,2)=q(1)*value(:,2)+q(2)*value(:,1)+q(3)*value(:,4)-q(4)*value(:,3)
+          rhs(:,row,3)=q(1)*value(:,3)-q(2)*value(:,4)+q(3)*value(:,1)+q(4)*value(:,2)
+          rhs(:,row,4)=q(1)*value(:,4)+q(2)*value(:,3)-q(3)*value(:,2)+q(4)*value(:,1)
+        end if
+      end do
+    end subroutine solve_triangle
+
+    ! Subtract LU(dst,src) * RHS(src) in quaternion order. The RHS index
+    ! runs fastest in storage, so DGEMM computes each transposed product.
+    subroutine update_block(n,nrhs,ld,rhs,half_products,src,width,dst,rows)
+      integer, intent(in) :: n, nrhs, ld, src, width, dst, rows
+      real(real64), intent(inout) :: rhs(nrhs,n,4), half_products(nrhs,ld,4)
+      integer :: component, left, right, j, k
+      real(real64) :: s, t, u, v
+
+      if (width<eight_product_width) then
+        do component=1,4
+          do left=1,4
+            right=right_component(left,component)
+            call dgemm('N','T',nrhs,rows,width,update_sign(left,component),rhs(1,src,right),nrhs, &
+                       lu(dst,src,left),n,1.0_real64,rhs(1,dst,component),nrhs)
+          end do
+        end do
+        return
+      end if
+
+      ! Pack both signs together. In P1:P4 the complementary LU and RHS
+      ! factors belong to different products. Store each where it will be used.
+      ! P1 = (d-c)(y-z), P2 = (a+b)(w+x), P3 = (a-b)(y+z), P4 = (c+d)(w-x).
+      call qa16_arm_pack_pair(rows,width,n,ld,lu(dst,src,4),lu(dst,src,3),lu_blocks(:,:,3),lu_blocks(:,:,1))
+      call qa16_arm_pack_pair(nrhs,width,nrhs,nrhs,rhs(1,src,3),rhs(1,src,4),rhs_blocks(:,:,2),rhs_blocks(:,:,1))
+      associate(lu_pack=>lu_blocks(:,:,1),rhs_pack=>rhs_blocks(:,:,1))
+        call dgemm('N','T',nrhs,rows,width,-1.0_real64,rhs_pack,nrhs,lu_pack,ld,1.0_real64,rhs(1,dst,1),nrhs)
+      end associate
+      call qa16_arm_pack_pair(rows,width,n,ld,lu(dst,src,1),lu(dst,src,2),lu_blocks(:,:,1),lu_blocks(:,:,2))
+      call qa16_arm_pack_pair(nrhs,width,nrhs,nrhs,rhs(1,src,1),rhs(1,src,2),rhs_blocks(:,:,1),rhs_blocks(:,:,3))
+      associate(lu_pack=>lu_blocks(:,:,1),rhs_pack=>rhs_blocks(:,:,1))
+        call dgemm('N','T',nrhs,rows,width,-1.0_real64,rhs_pack,nrhs,lu_pack,ld,1.0_real64,rhs(1,dst,2),nrhs)
+      end associate
+      associate(lu_pack=>lu_blocks(:,:,2),rhs_pack=>rhs_blocks(:,:,2))
+        call dgemm('N','T',nrhs,rows,width,-1.0_real64,rhs_pack,nrhs,lu_pack,ld,1.0_real64,rhs(1,dst,3),nrhs)
+      end associate
+      associate(lu_pack=>lu_blocks(:,:,3),rhs_pack=>rhs_blocks(:,:,3))
+        call dgemm('N','T',nrhs,rows,width,-1.0_real64,rhs_pack,nrhs,lu_pack,ld,1.0_real64,rhs(1,dst,4),nrhs)
+      end associate
+
+      ! P5 through P8 are shared. Fold the factor of one half into DGEMM.
+      ! P5,P6 use (b+d)(x+y), (b-d)(x-y). P7,P8 use (a+c)(w-z), (a-c)(w+z).
+      call qa16_arm_pack_pair(rows,width,n,ld,lu(dst,src,2),lu(dst,src,4),lu_blocks(:,:,1),lu_blocks(:,:,2))
+      call qa16_arm_pack_pair(nrhs,width,nrhs,nrhs,rhs(1,src,2),rhs(1,src,3),rhs_blocks(:,:,1),rhs_blocks(:,:,2))
+      associate(lu_pack=>lu_blocks(:,:,1),rhs_pack=>rhs_blocks(:,:,1))
+        call dgemm('N','T',nrhs,rows,width,0.5_real64,rhs_pack,nrhs,lu_pack,ld,0.0_real64,half_products(1,1,1),nrhs)
+      end associate
+      associate(lu_pack=>lu_blocks(:,:,2),rhs_pack=>rhs_blocks(:,:,2))
+        call dgemm('N','T',nrhs,rows,width,0.5_real64,rhs_pack,nrhs,lu_pack,ld,0.0_real64,half_products(1,1,2),nrhs)
+      end associate
+      call qa16_arm_pack_pair(rows,width,n,ld,lu(dst,src,1),lu(dst,src,3),lu_blocks(:,:,1),lu_blocks(:,:,2))
+      call qa16_arm_pack_pair(nrhs,width,nrhs,nrhs,rhs(1,src,1),rhs(1,src,4),rhs_blocks(:,:,2),rhs_blocks(:,:,1))
+      associate(lu_pack=>lu_blocks(:,:,1),rhs_pack=>rhs_blocks(:,:,1))
+        call dgemm('N','T',nrhs,rows,width,0.5_real64,rhs_pack,nrhs,lu_pack,ld,0.0_real64,half_products(1,1,3),nrhs)
+      end associate
+      associate(lu_pack=>lu_blocks(:,:,2),rhs_pack=>rhs_blocks(:,:,2))
+        call dgemm('N','T',nrhs,rows,width,0.5_real64,rhs_pack,nrhs,lu_pack,ld,0.0_real64,half_products(1,1,4),nrhs)
+      end associate
+
+      do j=1,rows
+        do k=1,nrhs
+          s=half_products(k,j,1)+half_products(k,j,2)
+          t=half_products(k,j,3)+half_products(k,j,4)
+          u=half_products(k,j,1)-half_products(k,j,2)
+          v=half_products(k,j,3)-half_products(k,j,4)
+          rhs(k,dst+j-1,1)=rhs(k,dst+j-1,1)+(s-t)
+          rhs(k,dst+j-1,2)=rhs(k,dst+j-1,2)+(s+t)
+          rhs(k,dst+j-1,3)=rhs(k,dst+j-1,3)-(u+v)
+          rhs(k,dst+j-1,4)=rhs(k,dst+j-1,4)-(u-v)
+        end do
+      end do
+    end subroutine update_block
+#endif
+  end subroutine quaternion_solve
 
 end module

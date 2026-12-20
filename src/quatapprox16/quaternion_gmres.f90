@@ -1,10 +1,13 @@
-! One real-density VR16 fit. All matrices use Fortran column-major storage.
+! One VR16 fit with a scalar or quaternion right-hand side. All matrices use Fortran column-major storage.
 ! Reference tables are read-only and common to all panels of the same rule.
 module quaternion_gmres_mod
   use iso_c_binding, only: dp=>c_double, ci=>c_int
   implicit none
   private
   public :: quaternion_gmres_quadratic
+#ifdef QUATAPPROX16_APPLE_ARM64
+  public :: quaternion_gmres_quadratic_slpn
+#endif
   integer, parameter :: n=136
 
   interface
@@ -26,5 +29,19 @@ module quaternion_gmres_mod
       real(dp), intent(out) :: a(4,n),relres
       integer(ci), intent(out) :: niter,info
     end subroutine
+#ifdef QUATAPPROX16_APPLE_ARM64
+
+    ! SLPn fits one quaternion per node, [0, sigma * local normal].
+    ! The stopping criterion uses the norm of the entire right-hand side.
+    subroutine quaternion_gmres_quadratic_slpn(md,density,a,zref_inv,dxi,deta,ainv,delta2, &
+        omega,ncorr,tol,maxiter,niter,relres,info) bind(C,name='qa16_quaternion_gmres_quadratic_slpn')
+      import :: dp,ci,n
+      real(dp), intent(in) :: md(4*n,4*n),density(n,4),zref_inv(n,n),dxi(n,n),deta(n,n)
+      real(dp), intent(in) :: ainv(2,2),delta2(3,n),omega,tol
+      integer(ci), intent(in) :: ncorr,maxiter
+      real(dp), intent(out) :: a(4,n),relres
+      integer(ci), intent(out) :: niter,info
+    end subroutine
+#endif
   end interface
 end module

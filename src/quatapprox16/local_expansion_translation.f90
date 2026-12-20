@@ -11,6 +11,7 @@ module local_expansion_translation_mod
   private
   public :: qa16_lap3ddlp_translate_r64, qa16_lap3dslp_translate_r64, qa16_solid_harmonics_r64
   public :: qa16_lap3ddlpn_translate_r64, qa16_omegasdlp_r64
+  public :: qa16_lap3ddlpnn_translate_r64
 
   integer, parameter :: nterms=16, nsource=136, ncoeff=153, nmodes=(nterms+1)**2
   ! The harmonic axes of the global axes x, y, z: harmonics take x([2,3,1]).
@@ -123,6 +124,93 @@ contains
 #endif
     call translate_batched(m,tx,a,at,.false.,.true.)
   end subroutine
+
+  ! Value, x,y,z and xx,xy,xz,yy,yz,zz of the same scalar DLP translation.
+  ! Use the scaled harmonic differentiation law of stokesdlpn16/translation.
+  ! Keep all six ordinary second derivatives, including the diagonal entries.
+  subroutine qa16_lap3ddlpnn_translate_r64(m,tx,a,at)
+    integer(int64), intent(in) :: m
+    real(real64), intent(in) :: tx(3,m),a(4,nsource)
+    complex(real64), intent(out) :: at(4,ncoeff,0:9,m)
+    complex(real64), parameter :: eye=(0._real64,1._real64)
+    real(real64) :: first(0:nterms,0:nterms),second(0:nterms,0:nterms)
+    real(real64) :: fact(0:2*nterms),norm(0:nterms,0:nterms),coef(4,nsource),ratio
+    complex(real64) :: h(0:nterms,-nterms:nterms),jet(-nterms:nterms,0:9,0:nterms-1)
+    complex(real64) :: row(4,0:9),z(0:9),g(3)
+    integer(int64) :: t
+    integer :: n,p,l,k,d,s,col
+
+    if (m<=0) return
+    call harmonic_recurrence(first,second)
+    fact(0)=1
+    do n=1,2*nterms
+      fact(n)=n*fact(n-1)
+    end do
+    do n=0,nterms
+      do p=0,n
+        norm(n,p)=sqrt(fact(n-p)*fact(n+p))
+        if (p==0) cycle
+        col=n*(n-1)/2+p
+        coef(:,col)=a(:,col)*norm(n,p)
+      end do
+    end do
+    coef(2:4,:)=-coef(2:4,:)
+
+    do t=1,m
+      call solid_harmonics(-tx([2,3,1],t),first,second,h)
+      ! Only the internal scaled harmonics carry the (-1)^p phase at -p.
+      ! At -tx, differentiation contributes one minus sign at each order.
+      jet=0
+      do d=0,nterms-1
+        do p=0,d
+          jet(p,0,d)=h(d,p)/norm(d,p)
+          if (p>0) jet(-p,0,d)=(-1)**p*conjg(jet(p,0,d))
+        end do
+        if (d==0) cycle
+        do p=-d,d
+          jet(p,1:3,d)=-lower(jet(:,0,d-1),p)
+          if (d<2) cycle
+          jet(p,4:6,d)=-lower(jet(:,1,d-1),p)
+          g=-lower(jet(:,2,d-1),p)
+          jet(p,7:8,d)=g(2:3)
+          g=-lower(jet(:,3,d-1),p)
+          jet(p,9,d)=g(3)
+        end do
+      end do
+      at(:,1,:,t)=0
+      do l=1,nterms
+        do k=0,l
+          row=0
+          do n=l,nterms
+            d=n-l
+            ratio=(-1)**d*fact(max(0,l-2))*fact(d)/(norm(l,k)*fact(n-1))
+            do p=max(1,k-d),k+d
+              col=n*(n-1)/2+p
+              if (k==0) then
+                z=aimag(jet(p,:,d))
+              else
+                z=-eye*jet(p-k,:,d)
+                if (p+k<=d) z=z+(-1)**k*eye*conjg(jet(p+k,:,d))
+              end if
+              do s=0,9
+                row(:,s)=row(:,s)+coef(:,col)*(ratio*z(s))
+              end do
+            end do
+          end do
+          at(:,(l+1)*(l+2)/2-k,:,t)=row
+        end do
+      end do
+    end do
+  contains
+    pure function lower(prev,k) result(grad)
+      complex(real64), intent(in) :: prev(-nterms:nterms)
+      integer, intent(in) :: k
+      complex(real64) :: grad(3)
+      grad(1)=prev(k)
+      grad(2)=(prev(k+1)-prev(k-1))/2
+      grad(3)=-eye*(prev(k+1)+prev(k-1))/2
+    end function lower
+  end subroutine qa16_lap3ddlpnn_translate_r64
 
   ! After RRQ's qao_omegasdlp_r64, for the correction rows: the transpose of the
   ! translation. moments(:,:,j) are target j's moments of its translated

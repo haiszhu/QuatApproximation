@@ -11,6 +11,7 @@
  * products, the harmonics and their derivatives in the target. */
 #include <arm_neon.h>
 #include <arm_sme.h>
+#include <assert.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -18,10 +19,11 @@
 #include <string.h>
 #include "qa16_arm.h"
 #include "neon_tile.h"
+#include "edge_moments.h"
 
 #define SME_TARGET __attribute__((target("sme2,sme-f64f64")))
 
-enum { NTERMS = 16, NSOURCE = 136, NCOEFF = 153, ROWS = 4 * NCOEFF, CHUNK = 64 };
+enum { NSOURCE = 136, NCOEFF = 153, ROWS = 4 * NCOEFF, CHUNK = 64 };
 /* Displacement harmonics through degree 16: real parts of degrees <= 15 (the
  * imaginary part of the DLP and SLP rows) and imaginary parts of degrees <= 16
  * (the SLP degree-zero row reads degree 16). */
@@ -148,7 +150,7 @@ static void make_tables(void)
  * Degree l owns 4(l+1) output rows, starting at shifted row 4*l*(l+1)/2.
  * The real part uses imaginary harmonics of degree <= 16-l; the imaginary
  * part uses real harmonics of degree <= 16-l on its first 4l rows. */
-typedef struct { int real_rows, real_terms, imag_rows, imag_terms; int64_t real_offset, imag_offset; } degree_block;
+typedef qa16_arm_degree_block degree_block;
 
 static int64_t degree_layout(degree_block block[NTERMS + 1], int first)
 {
@@ -430,39 +432,389 @@ static void translate_streaming(int64_t count, const degree_block *block, const 
 /* Each degree has a multiple of four rows. The last tile may use spare
  * columns in the padded harmonic and product buffers, never in tx or at. */
 static void translation_product(int rows, int count, int terms, const double *weights,
-                                const double *h, int ld, double *out)
+                                const double *h, int ld, double *out, int ldout)
 {
     int i = 0;
     for (; i + 12 <= rows; i += 12)
         for (int j = 0; j < count; j += 4)
-            qa16_neon_tile(6, 4, terms, weights + i, rows, h + j, ld, out + i + j * ROWS, ROWS);
+            qa16_neon_tile(6, 4, terms, weights + i, rows, h + j, ld, out + i + j * ldout, ldout);
     if (i + 8 <= rows) {
         for (int j = 0; j < count; j += 4)
-            qa16_neon_tile(4, 4, terms, weights + i, rows, h + j, ld, out + i + j * ROWS, ROWS);
+            qa16_neon_tile(4, 4, terms, weights + i, rows, h + j, ld, out + i + j * ldout, ldout);
         i += 8;
     }
     if (i < rows)
         for (int j = 0; j < count; j += 8)
-            qa16_neon_tile(2, 8, terms, weights + i, rows, h + j, ld, out + i + j * ROWS, ROWS);
+            qa16_neon_tile(2, 8, terms, weights + i, rows, h + j, ld, out + i + j * ldout, ldout);
+}
+
+static void translate_dlp_degrees(int count, const degree_block *block, const double *weights,
+                                  const double *hr, const double *hi, int ld, double *re, double *at, int top)
+{
+    /* The zero-initialized scratch retains zero in degree zero, the real
+     * part of degree 16 and each order-zero imaginary component. */
+    const int rows = 4 * (top + 1) * (top + 2) / 2;
+    double *im = re + rows * ld;
+    for (int l = 1; l <= top; ++l) {
+        const int row = 4 * l * (l + 1) / 2;
+        const degree_block b = block[l];
+        if (b.real_terms)
+            translation_product(b.real_rows, count, b.real_terms, weights + b.real_offset, hi, ld, re + row, rows);
+        translation_product(b.imag_rows, count, b.imag_terms, weights + b.imag_offset, hr, ld, im + row, rows);
+    }
+    for (int i = 0; i < count * rows; i += 2) {
+        const float64x2x2_t z = {{vld1q_f64(re + i), vld1q_f64(im + i)}};
+        vst2q_f64(at + 2 * i, z);
+    }
 }
 
 static void translate_dlp_neon(int count, const degree_block *block, const double *weights,
                                const double *hr, const double *hi, int ld, double *re, double *at)
 {
-    /* The zero-initialized scratch retains zero in degree zero, the real
-     * part of degree 16 and each order-zero imaginary component. */
-    double *im = re + ROWS * ld;
-    for (int l = 1; l <= NTERMS; ++l) {
-        const int row = 4 * l * (l + 1) / 2;
-        const degree_block b = block[l];
-        if (b.real_terms)
-            translation_product(b.real_rows, count, b.real_terms, weights + b.real_offset, hi, ld, re + row);
-        translation_product(b.imag_rows, count, b.imag_terms, weights + b.imag_offset, hr, ld, im + row);
+    translate_dlp_degrees(count, block, weights, hr, hi, ld, re, at, NTERMS);
+}
+
+/* Pack degrees 0:11 in batches of eight targets, real orders 0:d followed
+ * by imaginary orders 1:d. The last batch reads only padded scratch. */
+static void pack_displacements(int count, const double *hr, const double *hi, int ld, double *z)
+{
+    for (int t = 0; t < count; t += QA16_DLP_BATCH) {
+        double *dst = z + t * QA16_DLP_MODES;
+        for (int d = 0; d < NTERMS - QA16_DLP_SPLIT; ++d) {
+            for (int p = 0; p <= d; ++p)
+                memcpy(dst + (d * d + p) * QA16_DLP_BATCH, hr + (d * (d + 1) / 2 + p) * ld + t,
+                       QA16_DLP_BATCH * sizeof(double));
+            for (int p = 1; p <= d; ++p)
+                memcpy(dst + (d * d + d + p) * QA16_DLP_BATCH, hi + (d * (d - 1) / 2 + p - 1) * ld + t,
+                       QA16_DLP_BATCH * sizeof(double));
+        }
     }
-    for (int i = 0; i < count * ROWS; i += 2) {
-        const float64x2x2_t z = {{vld1q_f64(re + i), vld1q_f64(im + i)}};
-        vst2q_f64(at + 2 * i, z);
+}
+
+int qa16_arm_dlp_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                                const double *dsxbd, const double *edge_basis, const double *a,
+                                double *g1, double *g3, double *gas, double *work, double *f0)
+{
+    if (m <= 0) return 0;
+    pthread_once(&tables_once, make_tables);
+    degree_block block[NTERMS + 1];
+    const int64_t weight_count = degree_layout(block, 1);
+    const int ld = m < CHUNK ? ((int)m + 7) / 8 * 8 : CHUNK;
+    const int scratch = (REAL_MODES + IMAG_MODES + 8 * QA16_DLP_LOW) * ld;
+    double *weights = calloc((size_t)(weight_count + scratch), sizeof(double));
+    if (!weights) return 1;
+    double *hr = weights + weight_count, *hi = hr + REAL_MODES * ld, *re = hi + IMAG_MODES * ld;
+
+    /* All degrees use the same fitted density J*a. Keep the high weight
+     * blocks alive through the edge contraction, local to this call. */
+    double coeff[4 * NSOURCE];
+    for (int j = 0; j < NSOURCE; ++j) {
+        coeff[4 * j] = a[4 * j];
+        for (int c = 1; c < 4; ++c) coeff[4 * j + c] = -a[4 * j + c];
     }
+    harmonic_weights(coeff, block, weights, 0);
+
+    /* A single target cannot hold a padded batch of 144 modes alongside
+     * its low coefficients. For m >= one batch, padding uses < 2*m slots. */
+    _Static_assert(8 * QA16_DLP_LOW + 2 * QA16_DLP_MODES <= 8 * NCOEFF,
+                   "DLP translation workspace too small");
+    double ztail[QA16_DLP_BATCH * QA16_DLP_MODES];
+    double *z = m < QA16_DLP_BATCH ? ztail : work + 8 * QA16_DLP_LOW * m;
+    for (int64_t j = 0; j < m; j += CHUNK) {
+        const int count = m - j < CHUNK ? (int)(m - j) : CHUNK;
+        displacement_harmonics(count, tx + 3 * j, hr, hi, ld, NTERMS - 1);
+        pack_displacements(count, hr, hi, ld, z + QA16_DLP_MODES * j);
+        translate_dlp_degrees(count, block, weights, hr, hi, ld, re, work + 8 * QA16_DLP_LOW * j, QA16_DLP_SPLIT);
+    }
+    const int status = qa16_arm_dlp_split_edge(m, tx, nbd, sxbd, dsxbd, edge_basis, work, z,
+                                               block, weights, g1, g3, gas, f0);
+    free(weights);
+    return status;
+}
+
+/* Two LocLoc passes with the same fitted density. The first gives the base
+ * field. Weighting displacement degree d by d+1 in the second lets the edge
+ * contraction recover all three target derivatives from one translation. */
+int qa16_arm_dlpn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                                 const double *dsxbd, const double *edge_basis, const double *a,
+                                 double *g1, double *g3, double *g5, double *gas, double *work, double *f0)
+{
+    return qa16_arm_dlpn_translate_edge_ssq(m, tx, nbd, sxbd, dsxbd, edge_basis, a, g1, g3, g5,
+                                             gas, work, f0, NULL, NULL, NULL, NULL);
+}
+
+static inline int dlpn_swap_mask(const int64_t *id)
+{
+    return (id[0] != 0) | ((id[1] != 0) << 1) | ((id[2] != 0) << 2);
+}
+
+int qa16_arm_dlpn_translate_edge_ssq(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                                     const double *dsxbd, const double *edge_basis, const double *a,
+                                     double *g1, double *g3, double *g5, double *gas, double *work, double *f0,
+                                     const int64_t *ssq_id, const double *ssq_weights,
+                                     const double *ssq_linear, double *ssq_sum)
+{
+    enum { BATCH = QA16_DLP_BATCH, MODES = QA16_DLP_MODES, LOW = 8 * QA16_DLP_LOW };
+    enum { RADIAL = QA16_DLPN_RADIAL_MODES, D = NTERMS - QA16_DLP_SPLIT };
+    if (m <= 0) return 0;
+
+    /* Give each GL16 batch one SSQ edge mask. Only the translation input
+     * is reordered. Edge weights and results use the original target IDs. */
+    const double *targets = tx;
+    qa16_arm_dlpn_batch *batches = NULL;
+    double *extra = NULL;
+    if (ssq_sum && nbd == 48 && !qa16_arm_sme_available()) {
+        if (!ssq_id || !ssq_linear || (uint64_t)m > SIZE_MAX / (8 * NCOEFF * sizeof(double))) return 1;
+        int64_t counts[8] = {0}, next[8];
+        for (int64_t j = 0; j < m; ++j) ++counts[dlpn_swap_mask(ssq_id + 3 * j)];
+        if (counts[0] != m) {
+            if (!ssq_weights) return 1;
+            int64_t packed = 0;
+            for (int mask = 0; mask < 8; ++mask) {
+                next[mask] = packed;
+                packed += (counts[mask] + BATCH - 1) / BATCH * BATCH;
+            }
+            batches = malloc((size_t)(packed / BATCH) * sizeof(*batches));
+            if (!batches) return 1;
+
+            /* Up to seven padding lanes per mask can exceed the caller's
+             * scratch for short lists. Keep the public workspace unchanged. */
+            const int64_t needed = packed * (2 * LOW + MODES + RADIAL + 3);
+            if (needed > 8 * NCOEFF * m) {
+                extra = malloc((size_t)needed * sizeof(double));
+                if (!extra) {
+                    free(batches);
+                    return 1;
+                }
+                work = extra;
+            }
+            double *xyz = work + packed * (2 * LOW + MODES + RADIAL);
+            for (int64_t j = 0; j < m; ++j) {
+                const int mask = dlpn_swap_mask(ssq_id + 3 * j);
+                const int64_t k = next[mask]++;
+                qa16_arm_dlpn_batch *batch = batches + k / BATCH;
+                batch->mask = mask;
+                batch->count = (int)(k % BATCH) + 1;
+                batch->target[k % BATCH] = j;
+                memcpy(xyz + 3 * k, tx + 3 * j, 3 * sizeof(double));
+            }
+            for (int64_t k = 0; k < packed; k += BATCH) {
+                const int n = batches[k / BATCH].count;
+                for (int t = n; t < BATCH; ++t)
+                    memcpy(xyz + 3 * (k + t), xyz + 3 * (k + n - 1), 3 * sizeof(double));
+            }
+            targets = xyz;
+            m = packed;
+        }
+    }
+
+    pthread_once(&tables_once, make_tables);
+    degree_block block[NTERMS + 1];
+    const int64_t weight_count = degree_layout(block, 1);
+    const int ld = m < CHUNK ? ((int)m + BATCH - 1) / BATCH * BATCH : CHUNK;
+    const int scratch = (REAL_MODES + IMAG_MODES + LOW) * ld;
+    double *weights = calloc((size_t)(weight_count + scratch), sizeof(double));
+    if (!weights) {
+        free(extra);
+        free(batches);
+        return 1;
+    }
+    double *hr = weights + weight_count, *hi = hr + REAL_MODES * ld, *re = hi + IMAG_MODES * ld;
+
+    double coeff[4 * NSOURCE];
+    for (int j = 0; j < NSOURCE; ++j) {
+        coeff[4 * j] = a[4 * j];
+        for (int c = 1; c < 4; ++c) coeff[4 * j + c] = -a[4 * j + c];
+    }
+    harmonic_weights(coeff, block, weights, 0);
+
+    /* Each pass stores degrees 1:4 and a padded set of displacement modes.
+     * With at least one full batch the padded pitch is smaller than 2*m. */
+    _Static_assert(2 * LOW + 2 * (MODES + RADIAL) <= 8 * NCOEFF,
+                   "DLPn translation workspace too small");
+    const int64_t pitch = (m + BATCH - 1) / BATCH * BATCH;
+    double tail[BATCH * (MODES + RADIAL)];
+    double *low = work, *low_w = low + LOW * m;
+    double *z = m < BATCH ? tail : low_w + LOW * m, *z_w = z + MODES * pitch;
+    for (int64_t j = 0; j < m; j += CHUNK) {
+        const int count = m - j < CHUNK ? (int)(m - j) : CHUNK;
+        displacement_harmonics(count, targets + 3 * j, hr, hi, ld, NTERMS - 1);
+        pack_displacements(count, hr, hi, ld, z + MODES * j);
+        translate_dlp_degrees(count, block, weights, hr, hi, ld, re, low + LOW * j, QA16_DLP_SPLIT);
+
+        /* Reuse the recurrence in place. The degree-zero weight is one. */
+        for (int d = 1; d < NTERMS; ++d) {
+            double *r = hr + ld * d * (d + 1) / 2, *i = hi + ld * d * (d - 1) / 2;
+            for (int k = 0; k < (d + 1) * ld; k += 2)
+                vst1q_f64(r + k, vmulq_n_f64(vld1q_f64(r + k), d + 1));
+            for (int k = 0; k < d * ld; k += 2)
+                vst1q_f64(i + k, vmulq_n_f64(vld1q_f64(i + k), d + 1));
+        }
+        /* Jt uses degrees 0:11. Append degree 12 for Jr in the same batch,
+         * using the weighted harmonics already available for LocLoc. */
+        for (int t = 0; t < count; t += BATCH) {
+            double *dst = z_w + (j + t) * RADIAL;
+            pack_displacements(BATCH, hr + t, hi + t, ld, dst);
+            for (int p = 0; p <= D; ++p)
+                memcpy(dst + (MODES + p) * BATCH, hr + (D * (D + 1) / 2 + p) * ld + t, BATCH * sizeof(double));
+            for (int p = 1; p <= D; ++p)
+                memcpy(dst + (MODES + D + p) * BATCH, hi + (D * (D - 1) / 2 + p - 1) * ld + t, BATCH * sizeof(double));
+        }
+        translate_dlp_degrees(count, block, weights, hr, hi, ld, re, low_w + LOW * j, QA16_DLP_SPLIT);
+    }
+    const int status = qa16_arm_dlpn_split_edge(m, tx, nbd, sxbd, dsxbd, edge_basis, low, low_w, z, z_w,
+                                                block, weights, g1, g3, g5, gas, f0,
+                                                ssq_id, ssq_weights, ssq_linear, ssq_sum, batches);
+    free(extra);
+    free(batches);
+    free(weights);
+    return status;
+}
+
+/* The three DLPnn passes use the same fitted density and displacement
+ * recurrence. Translate degrees 1:4 explicitly and pack degrees d=0:11
+ * of the displacement for the edge maps of translated degrees 5:16. */
+int qa16_arm_dlpnn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *edge_basis,
+                                  const double *a, const double *la, const double *mu, double *line, double *gas)
+{
+    enum { BATCH = QA16_DLP_BATCH, LOW = 8 * QA16_DLP_LOW, MODES = QA16_DLP_MODES };
+    if (m <= 0) return 0;
+    pthread_once(&tables_once, make_tables);
+    degree_block block[NTERMS + 1];
+    const int64_t weight_count = degree_layout(block, 1);
+    const int ld = m < CHUNK ? ((int)m + BATCH - 1) / BATCH * BATCH : CHUNK;
+    const int scratch = (REAL_MODES + IMAG_MODES + LOW) * ld;
+    const size_t fixed = (size_t)weight_count + scratch;
+    if ((uint64_t)m > (SIZE_MAX / sizeof(double) - fixed) / (3 * (LOW + MODES)) - (BATCH - 1)) return 1;
+    const int64_t pitch = (m + BATCH - 1) / BATCH * BATCH;
+    double *weights = calloc(fixed + 3 * pitch * (LOW + MODES), sizeof(double));
+    if (!weights) return 1;
+    double *hr = weights + weight_count, *hi = hr + REAL_MODES * ld, *re = hi + IMAG_MODES * ld;
+    double *low = weights + fixed, *z = low + 3 * pitch * LOW;
+
+    double coeff[4 * NSOURCE];
+    for (int j = 0; j < NSOURCE; ++j) {
+        coeff[4 * j] = a[4 * j];
+        for (int c = 1; c < 4; ++c) coeff[4 * j + c] = -a[4 * j + c];
+    }
+    harmonic_weights(coeff, block, weights, 0);
+
+    for (int64_t j = 0; j < m; j += CHUNK) {
+        const int count = m - j < CHUNK ? (int)(m - j) : CHUNK;
+        displacement_harmonics(count, tx + 3 * j, hr, hi, ld, NTERMS - 1);
+        for (int pass = 0; pass < 3; ++pass) {
+            /* In-place weights 1, d+1, (d+1)(d+2). The Hessian pass
+             * doubles even the constant displacement mode. */
+            if (pass) {
+                for (int d = 0; d < NTERMS; ++d) {
+                    double *r = hr + ld * d * (d + 1) / 2, *i = hi + ld * d * (d - 1) / 2;
+                    for (int k = 0; k < (d + 1) * ld; k += 2)
+                        vst1q_f64(r + k, vmulq_n_f64(vld1q_f64(r + k), d + pass));
+                    for (int k = 0; k < d * ld; k += 2)
+                        vst1q_f64(i + k, vmulq_n_f64(vld1q_f64(i + k), d + pass));
+                }
+            }
+            const int64_t offset = pass * pitch + j;
+            pack_displacements(count, hr, hi, ld, z + offset * MODES);
+            translate_dlp_degrees(count, block, weights, hr, hi, ld, re, low + offset * LOW, QA16_DLP_SPLIT);
+        }
+    }
+    const int status = qa16_arm_dlpnn_split_edge(m, nbd, edge_basis, pitch, low, z, block, weights, la, mu, line, gas);
+    free(weights);
+    return status;
+}
+
+/* The SLPn fit already includes the source normal in the patch frame.
+ * Use the same displacement modes for all four quaternion fields. */
+int qa16_arm_slpn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                                 const double *dsxbd, const double *edge_basis, const double *a,
+                                 double *g1, double *g3, double *gas, double *work, double *f0)
+{
+    if (m <= 0) return 0;
+    pthread_once(&tables_once, make_tables);
+    degree_block block[NTERMS + 1];
+    const int64_t weight_count = degree_layout(block, 1);
+    const int ld = m < CHUNK ? ((int)m + 7) / 8 * 8 : CHUNK;
+    const int scratch = (REAL_MODES + IMAG_MODES + 8 * QA16_DLP_LOW) * ld;
+    double *weights = calloc((size_t)(weight_count + scratch), sizeof(double));
+    if (!weights) return 1;
+    double *hr = weights + weight_count, *hi = hr + REAL_MODES * ld, *re = hi + IMAG_MODES * ld;
+
+    /* All degrees use the same fitted density J*a. Keep the high weight
+     * blocks alive through the edge contraction, local to this call. */
+    double coeff[4 * NSOURCE];
+    for (int j = 0; j < NSOURCE; ++j) {
+        coeff[4 * j] = a[4 * j];
+        for (int c = 1; c < 4; ++c) coeff[4 * j + c] = -a[4 * j + c];
+    }
+    harmonic_weights(coeff, block, weights, 0);
+
+    /* A single target cannot hold a padded batch of 144 modes alongside
+     * its low coefficients. For m >= one batch, padding uses < 2*m slots. */
+    _Static_assert(8 * QA16_DLP_LOW + 2 * QA16_DLP_MODES <= 8 * NCOEFF,
+                   "SLPn translation workspace too small");
+    double ztail[QA16_DLP_BATCH * QA16_DLP_MODES];
+    double *z = m < QA16_DLP_BATCH ? ztail : work + 8 * QA16_DLP_LOW * m;
+    for (int64_t j = 0; j < m; j += CHUNK) {
+        const int count = m - j < CHUNK ? (int)(m - j) : CHUNK;
+        displacement_harmonics(count, tx + 3 * j, hr, hi, ld, NTERMS - 1);
+        pack_displacements(count, hr, hi, ld, z + QA16_DLP_MODES * j);
+        translate_dlp_degrees(count, block, weights, hr, hi, ld, re, work + 8 * QA16_DLP_LOW * j, QA16_DLP_SPLIT);
+    }
+    const int status = qa16_arm_slpn_split_edge(m, tx, nbd, sxbd, dsxbd, edge_basis, work, z,
+                                                block, weights, g1, g3, gas, f0);
+    free(weights);
+    return status;
+}
+
+/* The normal-density fit d needs the degree-zero row, hence imaginary
+ * displacement harmonics through 16. The second fit g starts at degree one. */
+int qa16_arm_slp_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                                const double *dsxbd, const double *edge_basis, const double *edge_values,
+                                const double *d, const double *g, double *g1, double *g3, double *gas,
+                                double *work, double *f0)
+{
+    if (m <= 0) return 0;
+    pthread_once(&tables_once, make_tables);
+    degree_block block[NTERMS + 1];
+    const int64_t weight_count = degree_layout(block, 0);
+    const int ld = m < CHUNK ? ((int)m + 7) / 8 * 8 : CHUNK;
+    const int scratch = (REAL_MODES + IMAG_MODES + 8 * QA16_DLP_LOW) * ld;
+    double *weights_d = calloc((size_t)(2 * weight_count + scratch), sizeof(double));
+    if (!weights_d) return 1;
+    double *weights_g = weights_d + weight_count;
+    double *hr = weights_g + weight_count, *hi = hr + REAL_MODES * ld, *re = hi + IMAG_MODES * ld;
+
+    double coeff[4 * NSOURCE];
+    for (int fit = 0; fit < 2; ++fit) {
+        const double *a = fit == 0 ? d : g;
+        for (int j = 0; j < NSOURCE; ++j) {
+            coeff[4 * j] = a[4 * j];
+            for (int c = 1; c < 4; ++c) coeff[4 * j + c] = -a[4 * j + c];
+        }
+        harmonic_weights(coeff, block, fit == 0 ? weights_d : weights_g, fit == 0);
+    }
+
+    /* Two low-degree expansions followed by the shared padded modes.
+     * A partial first batch can exceed the caller's per-target storage. */
+    _Static_assert(16 * QA16_DLP_LOW + 2 * QA16_DLP_MODES <= 8 * NCOEFF,
+                   "SLP translation workspace too small");
+    double *low_d = work, *low_g = low_d + 8 * QA16_DLP_LOW * m;
+    double ztail[QA16_DLP_BATCH * QA16_DLP_MODES];
+    double *z = m < QA16_DLP_BATCH ? ztail : low_g + 8 * QA16_DLP_LOW * m;
+    for (int64_t j = 0; j < m; j += CHUNK) {
+        const int count = m - j < CHUNK ? (int)(m - j) : CHUNK;
+        displacement_harmonics(count, tx + 3 * j, hr, hi, ld, NTERMS);
+        pack_displacements(count, hr, hi, ld, z + QA16_DLP_MODES * j);
+        translation_product(4, count, block[0].real_terms, weights_d + block[0].real_offset,
+                            hi, ld, re, 4 * QA16_DLP_LOW);
+        translate_dlp_degrees(count, block, weights_d, hr, hi, ld, re, low_d + 8 * QA16_DLP_LOW * j, QA16_DLP_SPLIT);
+        translate_dlp_degrees(count, block, weights_g, hr, hi, ld, re, low_g + 8 * QA16_DLP_LOW * j, QA16_DLP_SPLIT);
+    }
+    const int status = qa16_arm_slp_split_edge(m, tx, nbd, sxbd, dsxbd, edge_basis, edge_values,
+                                               low_d, low_g, z, block, weights_d, weights_g, g1, g3, gas, f0);
+    free(weights_d);
+    return status;
 }
 
 /* Batched translation for m >= 1 targets whose coefficients passed the
@@ -751,5 +1103,601 @@ void qa16_arm_omegasdlp(int64_t m, const double *tx, const double *moments, doub
                     if (both) dst[1] = vgetq_lane_f64(value, 1);
                 }
         }
+    }
+}
+
+/* ---- Scalar DLP on NEON, transposed edge moments and backward LocLoc. ----
+ * Both branches of omega_terms acting on the same row and column multiply
+ * the same moment. Sum their signed harmonics once per target and reuse the
+ * result across degrees and all four components. At order 16 the 7,244 DLP
+ * terms give 5,900 updates with 308 distinct pairs of displacement modes. */
+enum { DLP_PAIRS = 308 };
+typedef struct { uint16_t first, second; } mode_pair;
+typedef struct { uint16_t col, mode; } dlp_term;
+typedef struct { int start, real_only, imag_only, end; } dlp_range;
+typedef struct { float64x2_t re, im; } dlp_mode;
+
+static mode_pair dlp_pairs[DLP_PAIRS];
+static dlp_term dlp_terms[OMEGA_TERMS];
+static dlp_range dlp_rows[NCOEFF];
+static derivative_table dlp_derivatives;
+static pthread_once_t dlp_once = PTHREAD_ONCE_INIT;
+
+static void make_dlp_tables(void)
+{
+    pthread_once(&tables_once, make_tables);
+    derivative_constants(&dlp_derivatives);
+    int terms = 0, pairs = 0;
+    for (int l = 1; l <= NTERMS; ++l)
+        for (int r = 0; r <= l; ++r) {
+            const int row = l * (l + 1) / 2 + l - r;
+            int mode[NSOURCE];
+            for (int col = 0; col < NSOURCE; ++col) mode[col] = -1;
+            for (int t = omega_row_start[row]; t < omega_row_start[row + 1]; ++t) {
+                const int col = omega_terms[t].col, h = omega_terms[t].mode;
+                if (mode[col] < 0) {
+                    mode[col] = h;
+                    continue;
+                }
+                int i = 0;
+                while (i < pairs && (dlp_pairs[i].first != mode[col] || dlp_pairs[i].second != h)) ++i;
+                if (i == pairs) {
+                    assert(pairs < DLP_PAIRS);
+                    dlp_pairs[pairs++] = (mode_pair){mode[col], h};
+                }
+                mode[col] = OMEGA_MODES + i;
+            }
+
+            /* Im(H*M) needs only Re(M) when r=0, and only Im(M) when the
+             * sole displacement has order p-r=0. Keep the three loops separate. */
+            dlp_range *range = &dlp_rows[row];
+            range->start = terms;
+            for (int part = 0; part < 3; ++part) {
+                for (int n = l; n <= NTERMS; ++n)
+                    for (int p = 1; p <= n; ++p) {
+                        const int col = n * (n - 1) / 2 + p - 1, h = mode[col];
+                        if (h < 0) continue;
+                        const int kind = r == 0 ? 1 : (p == r && h < OMEGA_MODES ? 2 : 0);
+                        if (kind == part) dlp_terms[terms++] = (dlp_term){col, h};
+                    }
+                if (part == 0) range->real_only = terms;
+                if (part == 1) range->imag_only = terms;
+            }
+            range->end = terms;
+        }
+    assert(pairs == DLP_PAIRS && terms == 5900);
+}
+
+/* Same signed displacement modes as qa16_arm_omegasdlp, followed by the
+ * distinct sums used when both p+r and p-r are admissible. */
+static inline __attribute__((always_inline))
+void pack_dlp_modes(const double *hr, const double *hi, int stride, dlp_mode *h)
+{
+    /* The two targets are adjacent for scalar harmonics. Differentiated
+     * harmonics store the value and three derivatives for each target. */
+    for (int d = 0; d < NTERMS; ++d)
+        for (int q = 0; q <= d; ++q) {
+            const double scale = mode_factor[d][q];
+            const double *r = hr + 2 * stride * (d * (d + 1) / 2 + q);
+            const float64x2_t re = vmulq_n_f64((float64x2_t){r[0], r[stride]}, scale);
+            float64x2_t im = vdupq_n_f64(0.0);
+            const int b = 2 * MODES1 + d * d + d;
+            if (q > 0) {
+                const int i = d * (d - 1) / 2 + q - 1;
+                const double *v = hi + 2 * stride * i;
+                im = vmulq_n_f64((float64x2_t){v[0], v[stride]}, scale);
+                h[i] = (dlp_mode){re, im};
+                h[MODES1 + i] = (dlp_mode){-re, -im};
+                h[b - q] = q % 2 ? h[i] : h[MODES1 + i];
+            }
+            h[b + q] = (dlp_mode){-re, im};
+        }
+    for (int i = 0; i < DLP_PAIRS; ++i) {
+        const dlp_mode a = h[dlp_pairs[i].first], b = h[dlp_pairs[i].second];
+        h[OMEGA_MODES + i] = (dlp_mode){a.re + b.re, a.im + b.im};
+    }
+}
+
+static inline void dlp_displacements(int count, const double *tx, dlp_mode *h)
+{
+    double hr[2 * REAL_MODES] = {0}, hi[2 * IMAG_MODES] = {0};
+    displacement_harmonics(count, tx, hr, hi, 2, NTERMS - 1);
+    pack_dlp_modes(hr, hi, 1, h);
+}
+
+/* W_c = T^T I_c + (dT/dx_c)^T I_0. Both terms use the same paired DLP
+ * columns. Keep the value modes across axes and load each moment row
+ * directly into NEON registers for the two targets. */
+void qa16_arm_dlpn_backward(int64_t m, const double *tx, const double *restrict moments, double *restrict rows)
+{
+    pthread_once(&dlp_once, make_dlp_tables);
+    for (int64_t j = 0; j < m; j += 2) {
+        const int both = j + 1 < m;
+        double gr[8 * REAL_MODES], gi[8 * IMAG_MODES];
+        if (!both) {
+            memset(gr, 0, sizeof gr);
+            memset(gi, 0, sizeof gi);
+        }
+        displacement_gradients(1 + both, tx + 3 * j, gr, gi, 8);
+        dlp_mode h[OMEGA_MODES + DLP_PAIRS], dh[OMEGA_MODES + DLP_PAIRS];
+        pack_dlp_modes(gr, gi, 4, h);
+        for (int axis = 0; axis < 3; ++axis) {
+            pack_dlp_modes(gr + axis + 1, gi + axis + 1, 4, dh);
+            float64x2_t om[NSOURCE][4] = {0};
+            for (int row = 1; row < NCOEFF; ++row) {
+                /* Each target has four sets of complex quaternion moments,
+                 * with the undifferentiated set first. */
+                const double *a = moments + 8 * (row + NCOEFF * (4 * j));
+                const double *b = both ? a + 8 * NCOEFF * 4 : a;
+                const double *u = a + 8 * NCOEFF * (axis + 1), *v = b + 8 * NCOEFF * (axis + 1);
+                float64x2_t rc[4], ic[4], r0[4], i0[4];
+                for (int c = 0; c < 4; ++c) {
+                    const double scale = c ? -row_factor[0][row] : row_factor[0][row];
+                    const float64x2_t x = vld1q_f64(u + 2 * c), y = vld1q_f64(v + 2 * c);
+                    const float64x2_t z = vld1q_f64(a + 2 * c), w = vld1q_f64(b + 2 * c);
+                    rc[c] = vmulq_n_f64(vzip1q_f64(x, y), scale);
+                    ic[c] = vmulq_n_f64(vzip2q_f64(x, y), scale);
+                    r0[c] = vmulq_n_f64(vzip1q_f64(z, w), scale);
+                    i0[c] = vmulq_n_f64(vzip2q_f64(z, w), scale);
+                }
+                const dlp_range range = dlp_rows[row];
+                for (int e = range.start; e < range.real_only; ++e) {
+                    const dlp_term t = dlp_terms[e];
+                    const dlp_mode x = h[t.mode], y = dh[t.mode];
+                    float64x2_t *out = om[t.col];
+                    #pragma clang loop unroll(full)
+                    for (int c = 0; c < 4; ++c) {
+                        const float64x2_t value = vfmaq_f64(vfmaq_f64(out[c], x.im, rc[c]), x.re, ic[c]);
+                        out[c] = vfmaq_f64(vfmaq_f64(value, y.im, r0[c]), y.re, i0[c]);
+                    }
+                }
+                for (int e = range.real_only; e < range.imag_only; ++e) {
+                    const dlp_term t = dlp_terms[e];
+                    float64x2_t *out = om[t.col];
+                    for (int c = 0; c < 4; ++c)
+                        out[c] = vfmaq_f64(vfmaq_f64(out[c], h[t.mode].im, rc[c]), dh[t.mode].im, r0[c]);
+                }
+                for (int e = range.imag_only; e < range.end; ++e) {
+                    const dlp_term t = dlp_terms[e];
+                    float64x2_t *out = om[t.col];
+                    for (int c = 0; c < 4; ++c)
+                        out[c] = vfmaq_f64(vfmaq_f64(out[c], h[t.mode].re, ic[c]), dh[t.mode].re, i0[c]);
+                }
+            }
+            for (int c = 0; c < 4; ++c)
+                for (int k = 0; k < NSOURCE; ++k) {
+                    double *dst = rows + j + m * (k + NSOURCE * (c + 4 * axis));
+                    const float64x2_t value = vmulq_n_f64(om[k][c], col_factor[0][k]);
+                    if (both) vst1q_f64(dst, value);
+                    else vst1q_lane_f64(dst, value, 0);
+                }
+        }
+    }
+}
+
+/* Two targets per vector. Consume one complex quaternion per target while
+ * the derivative stencil is live, with the same component signs as LocLoc. */
+static inline __attribute__((always_inline))
+void accumulate_dlp_row(int row, const double *a, const double *b, const dlp_mode *restrict h,
+                        float64x2_t (*restrict om)[4])
+{
+    const double scale = row_factor[0][row];
+    float64x2_t re[4], im[4];
+    for (int c = 0; c < 4; ++c) {
+        const float64x2_t u = vld1q_f64(a + 2 * c), v = vld1q_f64(b + 2 * c);
+        re[c] = vmulq_n_f64(vzip1q_f64(u, v), c ? -scale : scale);
+        im[c] = vmulq_n_f64(vzip2q_f64(u, v), c ? -scale : scale);
+    }
+    const dlp_range range = dlp_rows[row];
+    for (int i = range.start; i < range.real_only; ++i) {
+        const dlp_term t = dlp_terms[i];
+        const dlp_mode z = h[t.mode];
+        float64x2_t *out = om[t.col];
+        for (int c = 0; c < 4; ++c) out[c] = vfmaq_f64(vfmaq_f64(out[c], z.im, re[c]), z.re, im[c]);
+    }
+    for (int i = range.real_only; i < range.imag_only; ++i) {
+        const dlp_term t = dlp_terms[i];
+        float64x2_t *out = om[t.col];
+        for (int c = 0; c < 4; ++c) out[c] = vfmaq_f64(out[c], h[t.mode].im, re[c]);
+    }
+    for (int i = range.imag_only; i < range.end; ++i) {
+        const dlp_term t = dlp_terms[i];
+        float64x2_t *out = om[t.col];
+        for (int c = 0; c < 4; ++c) out[c] = vfmaq_f64(out[c], h[t.mode].re, im[c]);
+    }
+}
+
+/* ---- DLPnn backward LocLoc on NEON. ----
+ * After lowering the degree, the Cartesian derivative stencils act on the
+ * output order p. Keep both parts of the complex sum, including p=0, until
+ * all six Hessian entries have used it. Each vector holds two targets. */
+enum { DLPNN_MODES = OMEGA_MODES + DLP_PAIRS };
+typedef struct { float64x2_t ri, ii, rr, ir; } dlpnn_mode;
+typedef struct { float64x2_t re[4], im[4]; } dlpnn_sum;
+
+static dlp_term dlpnn_terms[2][OMEGA_TERMS];
+static int dlpnn_start[2][NSOURCE + 1];
+static pthread_once_t dlpnn_once = PTHREAD_ONCE_INIT;
+
+static inline int dlpnn_index(int n, int p)
+{
+    return n * (n + 1) / 2 + p;
+}
+
+static void make_dlpnn_tables(void)
+{
+    pthread_once(&dlp_once, make_dlp_tables);
+    for (int order = 1; order <= 2; ++order) {
+        const int degree = NTERMS - order;
+        const int cols = degree * (degree + 1) / 2;
+        dlp_term *terms = dlpnn_terms[order - 1];
+        int *start = dlpnn_start[order - 1];
+        int count = 0;
+        for (int l = 1; l <= degree; ++l)
+            for (int r = l; r >= 0; --r) {
+                const int row = dlpnn_index(l, l - r);
+                start[row] = count;
+                /* The two branches coincide at p=0. Pack their sum separately. */
+                for (int n = l + r; n <= degree; ++n) {
+                    assert(count < OMEGA_TERMS);
+                    terms[count++] = (dlp_term){dlpnn_index(n, 0), DLPNN_MODES + dlpnn_index(n - l, r)};
+                }
+                /* Preserve the DLP row order, inserting one extra column per degree. */
+                const dlp_range range = dlp_rows[row];
+                for (int i = range.start; i < range.end; ++i) {
+                    const dlp_term t = dlp_terms[i];
+                    if (t.col >= cols) continue;
+                    int n = 1;
+                    while (t.col >= n * (n + 1) / 2) ++n;
+                    assert(count < OMEGA_TERMS);
+                    terms[count++] = (dlp_term){t.col + n + 1, t.mode};
+                }
+            }
+        start[dlpnn_index(degree + 1, 0)] = count;
+    }
+}
+
+/* The packed harmonic already contains d!. Restoring the differentiated
+ * degree contributes (d+1) or (d+1)(d+2). The first letter of each weight
+ * selects the moment part and the second selects the accumulated part. */
+static void dlpnn_weight_modes(const dlp_mode *h, int order, dlpnn_mode *modes)
+{
+    const float64x2_t zero = {0, 0};
+    for (int d = 0; d < NTERMS - order; ++d) {
+        const double w = (d + 1.0) * (order == 1 ? 1.0 : d + 2.0);
+        const int base = 2 * MODES1 + d * (d + 1);
+        const int p0 = DLPNN_MODES + dlpnn_index(d, 0);
+        modes[p0] = (dlpnn_mode){zero, zero, -w * h[base].re, zero};
+        for (int q = 1; q <= d; ++q) {
+            const int i = d * (d - 1) / 2 + q - 1;
+            const dlp_mode z = h[i + (q % 2 ? MODES1 : 0)];
+            modes[p0 + q] = (dlpnn_mode){zero, zero, (2 * w) * z.re, (-2 * w) * z.im};
+            for (int j = i; j <= i + MODES1; j += MODES1) {
+                const float64x2_t re = w * h[j].re, im = w * h[j].im;
+                modes[j] = (dlpnn_mode){im, re, re, -im};
+            }
+        }
+        for (int j = base - d; j <= base + d; ++j) {
+            const float64x2_t re = w * h[j].re, im = w * h[j].im;
+            modes[j] = (dlpnn_mode){im, re, -re, im};
+        }
+    }
+    for (int i = 0; i < DLP_PAIRS; ++i) {
+        const dlpnn_mode a = modes[dlp_pairs[i].first], b = modes[dlp_pairs[i].second];
+        modes[OMEGA_MODES + i] = (dlpnn_mode){a.ri + b.ri, a.ii + b.ii, a.rr + b.rr, a.ir + b.ir};
+    }
+}
+
+static void dlpnn_translate(const double *a, const double *b, const dlpnn_mode *restrict modes,
+                            int order, dlpnn_sum *restrict sums)
+{
+    const dlp_term *terms = dlpnn_terms[order - 1];
+    const int *start = dlpnn_start[order - 1];
+    memset(sums, 0, NSOURCE * sizeof(*sums));
+    for (int row = 1; row < dlpnn_index(NTERMS - order + 1, 0); ++row) {
+        float64x2_t re[4], im[4];
+        for (int c = 0; c < 4; ++c) {
+            const double scale = c ? -row_factor[0][row] : row_factor[0][row];
+            const float64x2_t u = vld1q_f64(a + 8 * row + 2 * c), v = vld1q_f64(b + 8 * row + 2 * c);
+            re[c] = vmulq_n_f64(vzip1q_f64(u, v), scale);
+            im[c] = vmulq_n_f64(vzip2q_f64(u, v), scale);
+        }
+        for (int i = start[row]; i < start[row + 1]; ++i) {
+            const dlp_term t = terms[i];
+            const dlpnn_mode z = modes[t.mode];
+            dlpnn_sum *out = sums + t.col;
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) {
+                out->im[c] = vfmaq_f64(vfmaq_f64(out->im[c], z.ri, re[c]), z.ii, im[c]);
+                out->re[c] = vfmaq_f64(vfmaq_f64(out->re[c], z.rr, re[c]), z.ir, im[c]);
+            }
+        }
+    }
+}
+
+/* The p-2 stencil reaches order -1 at p=1. In this signed basis its
+ * real part changes sign and its imaginary part is even. */
+static inline __attribute__((always_inline))
+float64x2_t dlpnn_part(const dlpnn_sum *sums, int n, int p, int c, int real_part)
+{
+    if (n < 1 || abs(p) > n) return vdupq_n_f64(0.0);
+    const dlpnn_sum *s = sums + dlpnn_index(n, abs(p));
+    if (!real_part) return s->im[c];
+    return p < 0 ? -s->re[c] : s->re[c];
+}
+
+static inline __attribute__((always_inline))
+float64x2_t dlpnn_first(const dlpnn_sum *s, int n, int p, int c, int axis)
+{
+    if (axis == 0) return -dlpnn_part(s, n, p, c, 0);
+    if (axis == 1) return 0.5 * (dlpnn_part(s, n, p - 1, c, 0) - dlpnn_part(s, n, p + 1, c, 0));
+    return 0.5 * (dlpnn_part(s, n, p - 1, c, 1) + dlpnn_part(s, n, p + 1, c, 1));
+}
+
+static inline __attribute__((always_inline))
+float64x2_t dlpnn_second(const dlpnn_sum *s, int n, int p, int c, int l)
+{
+    /* xx, xy, xz, yy, yz, zz */
+    if (l < 3) return -dlpnn_first(s, n, p, c, l);
+    if (l == 4) return 0.25 * (dlpnn_part(s, n, p - 2, c, 1) - dlpnn_part(s, n, p + 2, c, 1));
+    const float64x2_t ends = dlpnn_part(s, n, p - 2, c, 0) + dlpnn_part(s, n, p + 2, c, 0);
+    return (l == 3 ? 0.25 : -0.25) * ends - 0.5 * dlpnn_part(s, n, p, c, 0);
+}
+
+/* W_uv = T^T I_uv + T_u^T I_v + T_v^T I_u + T_uv^T I_0.
+ * Translate each I_u once through degree 15 and I_0 once through degree 14.
+ * Only T^T I_uv requires a separate translation for each Hessian entry. */
+void qa16_arm_dlpnn_backward(int64_t m, const double *tx, const double *restrict moments, double *restrict rows)
+{
+    enum { SLOT = 8 * NCOEFF, TARGET = 10 * SLOT };
+    static const int axes[6][2] = {{0,0}, {0,1}, {0,2}, {1,1}, {1,2}, {2,2}};
+    pthread_once(&dlpnn_once, make_dlpnn_tables);
+    for (int64_t j = 0; j < m; j += 2) {
+        const int both = j + 1 < m;
+        const double *a = moments + TARGET * j, *b = a + TARGET * both;
+        dlp_mode h[DLPNN_MODES];
+        dlpnn_mode modes[DLPNN_MODES + NSOURCE] = {0};
+        dlpnn_sum grad[3][NSOURCE], hess[NSOURCE];
+        dlp_displacements(1 + both, tx + 3 * j, h);
+        dlpnn_weight_modes(h, 1, modes);
+        for (int axis = 0; axis < 3; ++axis) {
+            const int offset = (axis + 1) * SLOT;
+            dlpnn_translate(a + offset, b + offset, modes, 1, grad[axis]);
+        }
+        dlpnn_weight_modes(h, 2, modes);
+        dlpnn_translate(a, b, modes, 2, hess);
+        for (int l = 0; l < 6; ++l) {
+            const int u = axes[l][0], v = axes[l][1];
+            float64x2_t om[NSOURCE][4] = {0};
+            for (int row = 1; row < NCOEFF; ++row) {
+                const int r = 8 * row + (4 + l) * SLOT;
+                accumulate_dlp_row(row, a + r, b + r, h, om);
+            }
+            for (int n = 1; n <= NTERMS; ++n)
+                for (int p = 1; p <= n; ++p) {
+                    const int k = n * (n - 1) / 2 + p - 1;
+                    for (int c = 0; c < 4; ++c) {
+                        const float64x2_t cross = dlpnn_first(grad[v], n - 1, p, c, u)
+                                                + dlpnn_first(grad[u], n - 1, p, c, v);
+                        const float64x2_t sum = om[k][c] + cross + dlpnn_second(hess, n - 2, p, c, l);
+                        const float64x2_t value = vmulq_n_f64(sum, col_factor[0][k]);
+                        double *dst = rows + j + m * (k + NSOURCE * (c + 4 * l));
+                        if (both) vst1q_f64(dst, value);
+                        else vst1q_lane_f64(dst, value, 0);
+                    }
+                }
+        }
+    }
+}
+
+void qa16_arm_dlp_edge_translate(int64_t m, const double *tx, const double *product, const double *low, double *omega)
+{
+    pthread_once(&dlp_once, make_dlp_tables);
+    const derivative_table *t = &dlp_derivatives;
+    const field_moment zero = {{0, 0}, {0, 0}, {0, 0}};
+    for (int64_t j = 0; j < m; j += 2) {
+        const int both = j + 1 < m;
+        float64x2_t om[NSOURCE][4] = {0};
+        dlp_mode h[OMEGA_MODES + DLP_PAIRS];
+        dlp_displacements(1 + both, tx + 3 * j, h);
+
+        /* The two linear moments include the solid angle. Degree zero vanishes. */
+        for (int row = 1; row <= 2; ++row) {
+            const double *a = low + 8 * (3 * j + row);
+            accumulate_dlp_row(row, a, a + 24 * both, h, om);
+        }
+        for (int l = 2; l <= NTERMS; ++l) {
+            const int row = l * (l + 1) / 2 + l;
+            const double *a = product + 3 * HWIDTH * j + (l - 1) * (l - 1) - 1;
+            const double *base[2] = {a, a + 3 * HWIDTH * both};
+            field_moment lo[2], mid[2];
+            double moment[2][8];
+            for (int lane = 0; lane < 2; ++lane) {
+                lo[lane] = load_moment(base[lane], 0);
+                mid[lane] = load_moment(base[lane], 1);
+                zero_moment(moment[lane], lo[lane], mid[lane], l, t->up[l][0]);
+            }
+            accumulate_dlp_row(row, moment[0], moment[1], h, om);
+            for (int r = 1; r <= l; ++r) {
+                for (int lane = 0; lane < 2; ++lane) {
+                    const field_moment hi = r + 1 < l ? load_moment(base[lane], r + 1) : zero;
+                    nonzero_moment(moment[lane], lo[lane], mid[lane], hi, t->dz[l][r], t->up[l][r], t->down[l][r]);
+                    lo[lane] = mid[lane];
+                    mid[lane] = hi;
+                }
+                accumulate_dlp_row(row - r, moment[0], moment[1], h, om);
+            }
+        }
+        for (int c = 0; c < 4; ++c)
+            for (int k = 0; k < NSOURCE; ++k) {
+                const float64x2_t value = vmulq_n_f64(om[k][c], col_factor[0][k]);
+                double *dst = omega + j + m * (k + NSOURCE * c);
+                if (both) vst1q_f64(dst, value);
+                else vst1q_lane_f64(dst, value, 0);
+            }
+    }
+}
+
+/* ---- Scalar SLP on NEON, paired alpha and chi rows. ----
+ * The two translations share the DLP table for degrees 1 through 16.
+ * Only chi has a degree-zero row, which uses displacement degree 16.
+ * Each target has two consecutive sets of three harmonic products and
+ * two sets of three low-degree complex quaternions. */
+enum { SLP_WIDTH = (NTERMS + 1) * (NTERMS + 1) - 1, SLP_LOW = 3 * 4 * 2 };
+
+static inline void slp_displacements(int count, const double *tx, dlp_mode *h)
+{
+    double hr[2 * NCOEFF] = {0}, hi[2 * IMAG_MODES] = {0};
+    displacement_harmonics(count, tx, hr, hi, 2, NTERMS);
+    for (int d = 0; d < NTERMS; ++d)
+        for (int q = 0; q <= d; ++q) {
+            const double scale = mode_factor[d][q];
+            const float64x2_t re = vmulq_n_f64(vld1q_f64(hr + 2 * (d * (d + 1) / 2 + q)), scale);
+            float64x2_t im = vdupq_n_f64(0.0);
+            const int b = 2 * MODES1 + d * d + d;
+            if (q > 0) {
+                const int i = d * (d - 1) / 2 + q - 1;
+                im = vmulq_n_f64(vld1q_f64(hi + 2 * i), scale);
+                h[i] = (dlp_mode){re, im};
+                h[MODES1 + i] = (dlp_mode){-re, -im};
+                h[b - q] = q % 2 ? h[i] : h[MODES1 + i];
+            }
+            h[b + q] = (dlp_mode){-re, im};
+        }
+    /* The constant chi moment is real, so only Im(H) enters this row. */
+    for (int q = 1; q <= NTERMS; ++q) {
+        const int i = NTERMS * (NTERMS - 1) / 2 + q - 1;
+        h[i].im = vmulq_n_f64(vld1q_f64(hi + 2 * i), mode_factor[NTERMS][q]);
+    }
+    for (int i = 0; i < DLP_PAIRS; ++i) {
+        const dlp_mode a = h[dlp_pairs[i].first], b = h[dlp_pairs[i].second];
+        h[OMEGA_MODES + i] = (dlp_mode){a.re + b.re, a.im + b.im};
+    }
+}
+
+static inline field_moment load_slp_moment(const double *base, int p)
+{
+    if (p == 0) return (field_moment){{base[0], 0}, {base[SLP_WIDTH], 0}, {base[2 * SLP_WIDTH], 0}};
+    const double *v = base + 2 * p - 1;
+    return (field_moment){vld1q_f64(v), vld1q_f64(v + SLP_WIDTH), vld1q_f64(v + 2 * SLP_WIDTH)};
+}
+
+/* The chi value weights are minus the alpha weights, including K3.
+ * Read degree l directly while the gradient stencil uses degree l-1. */
+static inline void slp_subtract_value(double *chi, const double *product, int l, int p)
+{
+    const field_moment value = load_slp_moment(product + (l * l - 1), p);
+    vst1q_f64(chi + 2, vld1q_f64(chi + 2) - value.x);
+    vst1q_f64(chi + 4, vld1q_f64(chi + 4) - value.y);
+    vst1q_f64(chi + 6, vld1q_f64(chi + 6) - value.z);
+}
+
+/* Both sets use one traversal of the signed modes. Each NEON lane holds
+ * one target, with alpha in components 0:3 and chi in components 4:7. */
+static inline __attribute__((always_inline))
+void accumulate_slp_row(int row, const double moment[2][2][8], const dlp_mode *restrict h,
+                        float64x2_t (*restrict om)[8])
+{
+    float64x2_t re[8], im[8];
+    for (int s = 0; s < 2; ++s) {
+        const double scale = row_factor[s][row];
+        for (int c = 0; c < 4; ++c) {
+            const float64x2_t u = vld1q_f64(moment[s][0] + 2 * c), v = vld1q_f64(moment[s][1] + 2 * c);
+            re[4 * s + c] = vmulq_n_f64(vzip1q_f64(u, v), c ? -scale : scale);
+            im[4 * s + c] = vmulq_n_f64(vzip2q_f64(u, v), c ? -scale : scale);
+        }
+    }
+    const dlp_range range = dlp_rows[row];
+    for (int i = range.start; i < range.real_only; ++i) {
+        const dlp_term t = dlp_terms[i];
+        const dlp_mode z = h[t.mode];
+        float64x2_t *out = om[t.col];
+        for (int c = 0; c < 8; ++c) out[c] = vfmaq_f64(vfmaq_f64(out[c], z.im, re[c]), z.re, im[c]);
+    }
+    for (int i = range.real_only; i < range.imag_only; ++i) {
+        const dlp_term t = dlp_terms[i];
+        float64x2_t *out = om[t.col];
+        for (int c = 0; c < 8; ++c) out[c] = vfmaq_f64(out[c], h[t.mode].im, re[c]);
+    }
+    for (int i = range.imag_only; i < range.end; ++i) {
+        const dlp_term t = dlp_terms[i];
+        float64x2_t *out = om[t.col];
+        for (int c = 0; c < 8; ++c) out[c] = vfmaq_f64(out[c], h[t.mode].re, im[c]);
+    }
+}
+
+void qa16_arm_slp_edge_translate(int64_t m, const double *tx, const double *product, const double *low,
+                                 double *restrict alpha, double *restrict chi)
+{
+    pthread_once(&dlp_once, make_dlp_tables);
+    const derivative_table *t = &dlp_derivatives;
+    const field_moment zero = {{0, 0}, {0, 0}, {0, 0}};
+    for (int64_t j = 0; j < m; j += 2) {
+        const int both = j + 1 < m;
+        const double *a[2] = {product + 6 * SLP_WIDTH * j, product + 6 * SLP_WIDTH * (j + both)};
+        const double *u[2] = {low + 2 * SLP_LOW * j, low + 2 * SLP_LOW * (j + both)};
+        float64x2_t om[NSOURCE][8], constant[4];
+        dlp_mode h[OMEGA_MODES + DLP_PAIRS];
+        slp_displacements(1 + both, tx + 3 * j, h);
+
+        /* The alpha constant vanishes. The chi constant includes the solid angle. */
+        for (int c = 0; c < 4; ++c) {
+            const float64x2_t w = {u[0][SLP_LOW + 2 * c], u[1][SLP_LOW + 2 * c]};
+            constant[c] = c ? -w : w;
+        }
+        for (int k = 0; k < NSOURCE; ++k)
+            for (int c = 0; c < 4; ++c) {
+                om[k][c] = vdupq_n_f64(0.0);
+                om[k][4 + c] = h[k].im * constant[c];
+            }
+
+        double moment[2][2][8];
+        for (int row = 1; row <= 2; ++row) {
+            for (int lane = 0; lane < 2; ++lane) {
+                for (int s = 0; s < 2; ++s)
+                    memcpy(moment[s][lane], u[lane] + SLP_LOW * s + 8 * row, sizeof(moment[s][lane]));
+                slp_subtract_value(moment[1][lane], a[lane], 1, 2 - row);
+            }
+            accumulate_slp_row(row, moment, h, om);
+        }
+
+        for (int l = 2; l <= NTERMS; ++l) {
+            const int row = l * (l + 1) / 2 + l;
+            const double *base[2][2];
+            field_moment lo[2][2], mid[2][2];
+            for (int lane = 0; lane < 2; ++lane) {
+                for (int s = 0; s < 2; ++s) {
+                    const double *b = a[lane] + s * 3 * SLP_WIDTH + (l - 1) * (l - 1) - 1;
+                    base[s][lane] = b;
+                    lo[s][lane] = load_slp_moment(b, 0);
+                    mid[s][lane] = load_slp_moment(b, 1);
+                    zero_moment(moment[s][lane], lo[s][lane], mid[s][lane], l, t->up[l][0]);
+                }
+                slp_subtract_value(moment[1][lane], a[lane], l, 0);
+            }
+            accumulate_slp_row(row, moment, h, om);
+            for (int p = 1; p <= l; ++p) {
+                for (int lane = 0; lane < 2; ++lane) {
+                    for (int s = 0; s < 2; ++s) {
+                        const field_moment hi = p + 1 < l ? load_slp_moment(base[s][lane], p + 1) : zero;
+                        nonzero_moment(moment[s][lane], lo[s][lane], mid[s][lane], hi,
+                                       t->dz[l][p], t->up[l][p], t->down[l][p]);
+                        lo[s][lane] = mid[s][lane];
+                        mid[s][lane] = hi;
+                    }
+                    slp_subtract_value(moment[1][lane], a[lane], l, p);
+                }
+                accumulate_slp_row(row - p, moment, h, om);
+            }
+        }
+
+        for (int k = 0; k < NSOURCE; ++k)
+            for (int s = 0; s < 2; ++s)
+                for (int c = 0; c < 4; ++c) {
+                    double *dst = (s ? chi : alpha) + j + m * (k + NSOURCE * c);
+                    const float64x2_t value = vmulq_n_f64(om[k][4 * s + c], col_factor[s][k]);
+                    if (both) vst1q_f64(dst, value);
+                    else vst1q_lane_f64(dst, value, 0);
+                }
     }
 }

@@ -18,14 +18,16 @@
  * product, and the edge terms combine their fields. */
 #include <arm_neon.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "qa16_arm.h"
 #include "neon_tile.h"
+#include "edge_moments.h"
 
-enum { NTERMS = 16, NCOEFF = 153, NHIGHER = 150, EDGE_WIDTH = 900, HWIDTH = 255, CHUNK = 32, CHUNK4 = 24 };
+enum { NCOEFF = 153, NHIGHER = 150, EDGE_WIDTH = 900, CHUNK = 32, CHUNK4 = 24 };
 /* Real, then imaginary, parts of the order -l..0 harmonics of degrees 1..16. */
 enum { VALUE_WIDTH = 2 * (NCOEFF - 1) };
 
@@ -113,22 +115,8 @@ static int basis_extreme(int64_t count, const double *basis)
     return any_extreme(count, basis);
 }
 
-/* ---- Constants of the sparse derivative identities. ---- */
-typedef struct { double dz[NTERMS + 1][NTERMS + 1], up[NTERMS + 1][NTERMS + 1], down[NTERMS + 1][NTERMS + 1]; } derivative_table;
-
-static void derivative_constants(derivative_table *t)
-{
-    for (int n = 2; n <= NTERMS; ++n)
-        for (int p = 0; p <= n; ++p) {
-            int u = (n - p) * (n - p - 1);
-            t->dz[n][p] = sqrt((double)((n - p) * (n + p)));
-            t->up[n][p] = 0.5 * sqrt((double)(u > 0 ? u : 0));
-            t->down[n][p] = 0.5 * sqrt((double)((n + p) * (n + p - 1)));
-        }
-}
-
 /* harmonics(:,column) = edge_basis(:,source-3)/dz for the global-x gradients. */
-static void recover_harmonics(int64_t nbd, const double *basis, const derivative_table *t, double *h)
+static void recover_harmonics_ld(int64_t nbd, const double *basis, const derivative_table *t, double *h, int64_t ld)
 {
     for (int n = 2; n <= NTERMS; ++n)
         for (int p = 0; p < n; ++p) {
@@ -138,10 +126,48 @@ static void recover_harmonics(int64_t nbd, const double *basis, const derivative
             const double *re = basis + (int64_t)(source - 3) * nbd;
             const double *im = basis + (int64_t)(NHIGHER + source - 3) * nbd;
             for (int64_t i = 0; i < nbd; ++i) {
-                h[column * nbd + i] = re[i] / scale;
-                if (p) h[(column + 1) * nbd + i] = im[i] / scale;
+                h[column * ld + i] = re[i] / scale;
+                if (p) h[(column + 1) * ld + i] = im[i] / scale;
             }
         }
+}
+
+static void recover_harmonics(int64_t nbd, const double *basis, const derivative_table *t, double *h)
+{
+    recover_harmonics_ld(nbd, basis, t, h, nbd);
+}
+
+/* Transpose of the scalar DLP field reduction. The edge gradients in degrees
+ * 2..16 come from the 255 real harmonics in degrees 1..15. */
+void qa16_arm_edge_harmonics(int64_t nbd, const double *edge_basis, double *harmonics)
+{
+    derivative_table table;
+    derivative_constants(&table);
+    recover_harmonics(nbd, edge_basis, &table, harmonics);
+}
+
+void qa16_arm_dlp_edge_moments(int64_t m, const double *restrict product, double *restrict moments)
+{
+    derivative_table table;
+    derivative_constants(&table);
+    const field_moment zero = {{0, 0}, {0, 0}, {0, 0}};
+    for (int64_t j = 0; j < m; ++j) {
+        for (int n = 2; n <= NTERMS; ++n) {
+            const double *base = product + 3 * HWIDTH * j + (n - 1) * (n - 1) - 1;
+            double *order0 = moments + 8 * (NCOEFF * j + n * (n + 1) / 2 + n);
+            field_moment lo = load_moment(base, 0), mid = load_moment(base, 1);
+            zero_moment(order0, lo, mid, n, table.up[n][0]);
+            for (int p = 1; p < n - 1; ++p) {
+                const field_moment hi = load_moment(base, p + 1);
+                nonzero_moment(order0 - 8 * p, lo, mid, hi, table.dz[n][p], table.up[n][p], table.down[n][p]);
+                lo = mid;
+                mid = hi;
+            }
+            /* Degree n-1 has no orders n or n+1. */
+            nonzero_moment(order0 - 8 * (n - 1), lo, mid, zero, table.dz[n][n - 1], 0, table.down[n][n - 1]);
+            nonzero_moment(order0 - 8 * n, mid, zero, zero, 0, 0, table.down[n][n]);
+        }
+    }
 }
 
 /* ---- Reduced coefficients of one degree for two targets (lanes). ----
@@ -301,14 +327,81 @@ build_degree(int n, const double *at_a, const double *at_b, const derivative_tab
 
 /* GL16 and GL24 give 48 and 72 rows. Both fit complete 12-row tiles.
  * The three fields have even pitch, so at most two columns remain. */
-static void dlp_edge_product(int rows, int cols, const double *harmonics, const double *coef, double *field)
+static inline __attribute__((always_inline))
+void dlp_product(int rows, int cols, int terms, const double *harmonics, const double *coef, int ld,
+                 double *field, int add)
 {
     for (int i = 0; i < rows; i += 12) {
         int j = 0;
         for (; j + 4 <= cols; j += 4)
-            qa16_neon_tile(6, 4, HWIDTH, harmonics + i, rows, coef + j, cols, field + i + j * rows, rows);
+            qa16_neon_tile_update(6, 4, terms, harmonics + i, rows, coef + j, ld, field + i + j * rows, rows, add);
         if (j < cols)
-            qa16_neon_tile(6, 2, HWIDTH, harmonics + i, rows, coef + j, cols, field + i + j * rows, rows);
+            qa16_neon_tile_update(6, 2, terms, harmonics + i, rows, coef + j, ld, field + i + j * rows, rows, add);
+    }
+}
+
+static void dlp_edge_product(int rows, int cols, const double *harmonics, const double *coef, double *field)
+{
+    dlp_product(rows, cols, HWIDTH, harmonics, coef, cols, field, 0);
+}
+
+enum { DLP_LOW_WIDTH = QA16_DLP_SPLIT * QA16_DLP_SPLIT - 1 };
+
+/* Coefficient of one displacement mode in translated degree l. pack_displacements
+ * orders each degree d as Re(0:d), Im(1:d). The imaginary translation rows
+ * omit order zero. A four-mode tile can straddle the last admissible degree. */
+static void dlp_weight_column(int l, int d, int order, const qa16_arm_degree_block *b,
+                              const double *weights, double *at)
+{
+    if (l + d > NTERMS) {
+        memset(at, 0, 8 * (l + 1) * sizeof(double));
+    } else if (order <= d) {
+        const int mode = d * (d + 1) / 2 + order;
+        const double *w = weights + b->imag_offset + mode * b->imag_rows;
+        for (int i = 0; i < b->imag_rows; ++i) {
+            at[2 * i] = 0.0;
+            at[2 * i + 1] = w[i];
+        }
+        memset(at + 8 * l, 0, 8 * sizeof(double));
+    } else {
+        const int mode = d * (d - 1) / 2 + (order - d) - 1;
+        const double *w = weights + b->real_offset + mode * b->real_rows;
+        for (int i = 0; i < b->real_rows; ++i) {
+            at[2 * i] = w[i];
+            at[2 * i + 1] = 0.0;
+        }
+    }
+}
+
+/* Edge degree q=l-1 and displacement degree d satisfy q+d <= 15.
+ * For l=5:16 apply the derivative identities to the translation weights
+ * once per density. Build four columns at a time of each of the three
+ * rows-by-144 maps. The same 12-column scratch serves all 36 tiles. */
+static void dlp_high_map(int rows, const double *h, const derivative_table *table,
+                         const qa16_arm_degree_block *block, const double *weights, double *coef, double *map)
+{
+    double unit[2][8 * NCOEFF];
+    int degree[QA16_DLP_MODES];
+    for (int d = 0; d < NTERMS - QA16_DLP_SPLIT; ++d)
+        for (int u = d * d; u < (d + 1) * (d + 1); ++u) degree[u] = d;
+
+    for (int u = 0; u < QA16_DLP_MODES; u += 4) {
+        const int top = NTERMS - degree[u];
+        for (int l = QA16_DLP_SPLIT + 1; l <= top; ++l) {
+            const int start = l * (l + 1) / 2;
+            for (int j = 0; j < 4; j += 2) {
+                for (int lane = 0; lane < 2; ++lane) {
+                    const int v = u + j + lane, d = degree[v];
+                    dlp_weight_column(l, d, v - d * d, block + l, weights, unit[lane] + 8 * start);
+                }
+                coefficient_scan scan = {halfword_start(), scan_start()};
+                build_degree(l, unit[0], unit[1], table, coef + j, 12, 4, &scan, 0);
+            }
+        }
+        const int terms = top * top - 1 - DLP_LOW_WIDTH;
+        for (int c = 0; c < 3; ++c)
+            dlp_product(rows, 4, terms, h + DLP_LOW_WIDTH * rows, coef + DLP_LOW_WIDTH * 12 + c * 4,
+                        12, map + (size_t)(c * QA16_DLP_MODES + u) * rows, 0);
     }
 }
 
@@ -455,16 +548,368 @@ static void edge_terms(int64_t nbd, const double *s, const double *tangent, cons
     }
 }
 
+/* edge_field(conjg(at),linear_basis) for the two degree-one orders
+ * (-1,0). Their gradients are (0,-s,i*s) and (1,0,0), respectively. */
+static void dlp_linear_terms(const double *at, double *linear, double *gas)
+{
+    const double s = sqrt(2.0) / 2.0;
+    const double *p = at + 8, *r = at + 16;
+    linear[0] = (p[5] * s + p[6] * s) + r[0];
+    linear[1] = (-p[0] * s - p[3] * s) + r[6];
+    linear[2] = (p[1] * s - p[2] * s) - r[4];
+    *gas = (-p[4] * s + p[7] * s) + r[2];
+}
+
+int qa16_arm_dlp_split_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                            const double *dsxbd, const double *edge_basis, const double *low, const double *z,
+                            const qa16_arm_degree_block *block, const double *weights,
+                            double *g1, double *g3, double *gas, double *f0)
+{
+    enum { LOW_STRIDE = 8 * QA16_DLP_LOW, MAP_WIDTH = 3 * QA16_DLP_MODES, WIDTH = 3 * QA16_DLP_BATCH };
+    if (nbd == 0) {
+        double linear[3];
+        for (int64_t j = 0; j < m; ++j) dlp_linear_terms(low + j * LOW_STRIDE, linear, gas + j);
+        return 0;
+    }
+    /* Pad only the internal products. GL16 and GL24 already fill whole tiles. */
+    if (nbd < 0 || nbd > INT_MAX / HWIDTH - 11) return 1;
+    const int rows = ((int)nbd + 11) / 12 * 12;
+    const int ncoef = 12 * HWIDTH;
+    _Static_assert(12 * HWIDTH >= WIDTH * DLP_LOW_WIDTH, "insufficient low-degree scratch");
+    const size_t size = (size_t)rows * (HWIDTH + MAP_WIDTH + WIDTH) + ncoef + 6 * nbd;
+    double *h = malloc(size * sizeof(double));
+    if (!h) return 1;
+    double *map = h + HWIDTH * rows, *field = map + (size_t)MAP_WIDTH * rows;
+    double *coef = field + WIDTH * rows, *points = coef + ncoef, *tangents = points + 3 * nbd;
+    derivative_table table;
+    derivative_constants(&table);
+    if (rows != nbd) memset(h, 0, (size_t)rows * HWIDTH * sizeof(double));
+    recover_harmonics_ld(nbd, edge_basis, &table, h, rows);
+    dlp_high_map(rows, h, &table, block, weights, coef, map);
+    for (int64_t i = 0; i < nbd; ++i)
+        for (int c = 0; c < 3; ++c) {
+            points[c * nbd + i] = sxbd[3 * i + c];
+            tangents[c * nbd + i] = dsxbd[3 * i + c];
+        }
+
+    for (int64_t j0 = 0; j0 < m; j0 += QA16_DLP_BATCH) {
+        const int count = m - j0 < QA16_DLP_BATCH ? (int)(m - j0) : QA16_DLP_BATCH;
+        const int pitch = (count + 1) & ~1, cols = 3 * pitch;
+        coefficient_scan scan = {halfword_start(), scan_start()};
+        for (int t = 0; t < count; t += 2) {
+            const double *a = low + (j0 + t) * LOW_STRIDE;
+            const double *b = t + 1 < count ? a + LOW_STRIDE : a;
+            for (int l = 2; l <= QA16_DLP_SPLIT; ++l)
+                build_degree(l, a, b, &table, coef + t, cols, pitch, &scan, 0);
+        }
+        dlp_product(rows, cols, DLP_LOW_WIDTH, h, coef, cols, field, 0);
+        for (int c = 0; c < 3; ++c)
+            dlp_product(rows, pitch, QA16_DLP_MODES, map + (size_t)c * QA16_DLP_MODES * rows,
+                        z + j0 * QA16_DLP_MODES, QA16_DLP_BATCH, field + c * pitch * rows, 1);
+
+        for (int t = 0; t < count; ++t) {
+            const int64_t j = j0 + t;
+            double linear[3];
+            dlp_linear_terms(low + j * LOW_STRIDE, linear, gas + j);
+            const double *f = field + t * rows;
+            if (f0)
+                for (int c = 0; c < 3; ++c)
+                    memcpy(f0 + (3 * j + c) * nbd, f + c * pitch * rows, (size_t)nbd * sizeof(double));
+            edge_terms(nbd, points, tangents, tx + 3 * j, linear, f, f + pitch * rows, f + 2 * pitch * rows,
+                       NULL, NULL, NULL, NULL, g1 + j * nbd, g3 + j * nbd, NULL);
+        }
+    }
+    free(h);
+    return 0;
+}
+
+/* For degrees 5:16, form the four edge maps once per fit. Each tile
+ * holds four displacement modes for each of the four fields. */
+static void slpn_high_map(int rows, const double *h, const derivative_table *table,
+                          const qa16_arm_degree_block *block, const double *weights, double *coef, double *map)
+{
+    double unit[2][8 * NCOEFF];
+    int degree[QA16_DLP_MODES];
+    for (int d = 0; d < NTERMS - QA16_DLP_SPLIT; ++d)
+        for (int u = d * d; u < (d + 1) * (d + 1); ++u) degree[u] = d;
+
+    for (int u = 0; u < QA16_DLP_MODES; u += 4) {
+        const int top = NTERMS - degree[u];
+        for (int l = QA16_DLP_SPLIT + 1; l <= top; ++l) {
+            const int start = l * (l + 1) / 2;
+            for (int j = 0; j < 4; j += 2) {
+                for (int lane = 0; lane < 2; ++lane) {
+                    const int v = u + j + lane, d = degree[v];
+                    dlp_weight_column(l, d, v - d * d, block + l, weights, unit[lane] + 8 * start);
+                }
+                coefficient_scan scan = {halfword_start(), scan_start()};
+                build_degree(l, unit[0], unit[1], table, coef + j, 16, 4, &scan, 1);
+            }
+        }
+        const int terms = top * top - 1 - DLP_LOW_WIDTH;
+        for (int c = 0; c < 4; ++c)
+            dlp_product(rows, 4, terms, h + DLP_LOW_WIDTH * rows, coef + DLP_LOW_WIDTH * 16 + c * 4,
+                        16, map + (size_t)(c * QA16_DLP_MODES + u) * rows, 0);
+    }
+}
+
+/* Apply 1, i, j and k on the left to the two degree-one orders.
+ * The signed permutations commute with complex conjugation. */
+static inline void slpn_linear_terms(const double *at, double *linear, double *gas)
+{
+    static const int index[4][4] = {{0, 1, 2, 3}, {1, 0, 3, 2}, {2, 3, 0, 1}, {3, 2, 1, 0}};
+    static const double sign[4][4] = {{1, 1, 1, 1}, {-1, 1, -1, 1}, {-1, 1, 1, -1}, {-1, -1, 1, 1}};
+    for (int p = 0; p < 4; ++p) {
+        double q[24];
+        for (int k = 8; k <= 16; k += 8)
+            for (int c = 0; c < 4; ++c)
+                for (int i = 0; i < 2; ++i)
+                    q[k + 2 * c + i] = sign[p][c] * at[k + 2 * index[p][c] + i];
+        dlp_linear_terms(q, linear + 3 * p, gas + p);
+    }
+}
+
+int qa16_arm_slpn_split_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                             const double *dsxbd, const double *edge_basis, const double *low, const double *z,
+                             const qa16_arm_degree_block *block, const double *weights,
+                             double *g1, double *g3, double *gas, double *f0)
+{
+    enum { LOW_STRIDE = 8 * QA16_DLP_LOW, MAP_WIDTH = 4 * QA16_DLP_MODES, WIDTH = 4 * QA16_DLP_BATCH };
+    if (nbd == 0) {
+        double linear[12];
+        for (int64_t j = 0; j < m; ++j) slpn_linear_terms(low + j * LOW_STRIDE, linear, gas + 4 * j);
+        return 0;
+    }
+    /* Pad only the internal products. GL16 and GL24 already fill whole tiles. */
+    if (nbd < 0 || nbd > INT_MAX / HWIDTH - 11) return 1;
+    const int rows = ((int)nbd + 11) / 12 * 12;
+    const int ncoef = 16 * HWIDTH;
+    _Static_assert(16 * HWIDTH >= WIDTH * DLP_LOW_WIDTH, "insufficient low-degree scratch");
+    const size_t size = (size_t)rows * (HWIDTH + MAP_WIDTH + WIDTH) + ncoef + 6 * nbd;
+    double *h = malloc(size * sizeof(double));
+    if (!h) return 1;
+    double *map = h + HWIDTH * rows, *field = map + (size_t)MAP_WIDTH * rows;
+    double *coef = field + WIDTH * rows, *points = coef + ncoef, *tangents = points + 3 * nbd;
+    derivative_table table;
+    derivative_constants(&table);
+    if (rows != nbd) memset(h, 0, (size_t)rows * HWIDTH * sizeof(double));
+    recover_harmonics_ld(nbd, edge_basis, &table, h, rows);
+    slpn_high_map(rows, h, &table, block, weights, coef, map);
+    for (int64_t i = 0; i < nbd; ++i)
+        for (int c = 0; c < 3; ++c) {
+            points[c * nbd + i] = sxbd[3 * i + c];
+            tangents[c * nbd + i] = dsxbd[3 * i + c];
+        }
+
+    for (int64_t j0 = 0; j0 < m; j0 += QA16_DLP_BATCH) {
+        const int count = m - j0 < QA16_DLP_BATCH ? (int)(m - j0) : QA16_DLP_BATCH;
+        const int pitch = (count + 1) & ~1, cols = 4 * pitch;
+        coefficient_scan scan = {halfword_start(), scan_start()};
+        for (int t = 0; t < count; t += 2) {
+            const double *a = low + (j0 + t) * LOW_STRIDE;
+            const double *b = t + 1 < count ? a + LOW_STRIDE : a;
+            for (int l = 2; l <= QA16_DLP_SPLIT; ++l)
+                build_degree(l, a, b, &table, coef + t, cols, pitch, &scan, 1);
+        }
+        dlp_product(rows, cols, DLP_LOW_WIDTH, h, coef, cols, field, 0);
+        for (int c = 0; c < 4; ++c)
+            dlp_product(rows, pitch, QA16_DLP_MODES, map + (size_t)c * QA16_DLP_MODES * rows,
+                        z + j0 * QA16_DLP_MODES, QA16_DLP_BATCH, field + c * pitch * rows, 1);
+
+        for (int t = 0; t < count; ++t) {
+            const int64_t j = j0 + t;
+            double linear[12];
+            slpn_linear_terms(low + j * LOW_STRIDE, linear, gas + 4 * j);
+            const double *f = field + t * rows;
+            if (f0)
+                for (int c = 0; c < 4; ++c)
+                    memcpy(f0 + (4 * j + c) * nbd, f + c * pitch * rows, (size_t)nbd * sizeof(double));
+            edge_terms(nbd, points, tangents, tx + 3 * j, linear, f, f + pitch * rows, f + 2 * pitch * rows,
+                       NULL, NULL, NULL, NULL, g1 + 4 * j * nbd, g3 + 4 * j * nbd, f + 3 * pitch * rows);
+        }
+    }
+    free(h);
+    return 0;
+}
+
+/* The SLP value basis starts at degree one. In each displacement degree,
+ * real modes multiply imaginary edge harmonics and imaginary modes multiply
+ * real edge harmonics. The next group overwrites the padding column of an
+ * odd group. Reserve one extra column for the final group of each field. */
+enum { SLP_LOW_VALUES = QA16_DLP_LOW - 1, SLP_MAP_STRIDE = QA16_DLP_MODES + 1 };
+
+static void slp_value_high_map(int rows, const double *edge_values, const qa16_arm_degree_block *block,
+                               const double *weights, double *coef, double *map)
+{
+    for (int d = 0; d < NTERMS - QA16_DLP_SPLIT; ++d) {
+        const int top = NTERMS - d;
+        const int terms = (top + 1) * (top + 2) / 2 - QA16_DLP_LOW;
+        for (int imag = 0; imag <= 1; ++imag) {
+            const int count = d + 1 - imag;
+            if (!count) continue;
+            const int pitch = (count + 1) & ~1;
+            const int base = d * d + (imag ? d + 1 : 0);
+            const int start = d * (imag ? d - 1 : d + 1) / 2;
+            const double *v = edge_values + (SLP_LOW_VALUES + (imag ? 0 : NCOEFF - 1)) * rows;
+            for (int l = QA16_DLP_SPLIT + 1; l <= top; ++l) {
+                const qa16_arm_degree_block b = block[l];
+                const int width = imag ? b.real_rows : b.imag_rows;
+                const double *w = weights + (imag ? b.real_offset : b.imag_offset) + start * width;
+                const int first = l * (l + 1) / 2 - QA16_DLP_LOW;
+                for (int k = 0; k <= l; ++k) {
+                    double *dst = coef + (first + k) * 3 * pitch;
+                    /* The imaginary translation omits the order-zero row. */
+                    if (!imag && k == l) {
+                        memset(dst, 0, 3 * pitch * sizeof(double));
+                        continue;
+                    }
+                    for (int c = 0; c < 3; ++c) {
+                        for (int t = 0; t < count; ++t)
+                            dst[c * pitch + t] = w[t * width + 4 * k + 1 + c];
+                        if (count < pitch) dst[c * pitch + count] = 0;
+                    }
+                }
+            }
+            for (int c = 0; c < 3; ++c)
+                dlp_product(rows, pitch, terms, v, coef + c * pitch, 3 * pitch,
+                            map + (size_t)(c * SLP_MAP_STRIDE + base) * rows, 0);
+        }
+    }
+}
+
+int qa16_arm_slp_split_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                            const double *dsxbd, const double *edge_basis, const double *edge_values,
+                            const double *low_d, const double *low_g, const double *z,
+                            const qa16_arm_degree_block *block, const double *weights_d, const double *weights_g,
+                            double *g1, double *g3, double *gas, double *f0)
+{
+    enum { LOW_STRIDE = 8 * QA16_DLP_LOW, WIDTH = 3 * QA16_DLP_BATCH,
+           MAP_WIDTH = 3 * (2 * QA16_DLP_MODES + SLP_MAP_STRIDE),
+           MAX_PITCH = (NTERMS - QA16_DLP_SPLIT + 1) & ~1,
+           NCOEF = 3 * MAX_PITCH * (NCOEFF - QA16_DLP_LOW) };
+    if (nbd == 0) {
+        for (int64_t j = 0; j < m; ++j) {
+            double linear[3];
+            dlp_linear_terms(low_g + j * LOW_STRIDE, linear, gas + j);
+            gas[j] += low_d[j * LOW_STRIDE];
+        }
+        return 0;
+    }
+    if (nbd < 0 || nbd > INT_MAX / VALUE_WIDTH - 11) return 1;
+    const int rows = ((int)nbd + 11) / 12 * 12;
+    _Static_assert(NCOEF >= 12 * HWIDTH && NCOEF >= WIDTH * DLP_LOW_WIDTH &&
+                   NCOEF >= 2 * WIDTH * SLP_LOW_VALUES, "insufficient SLP coefficient scratch");
+    const int padding = rows == nbd ? 0 : VALUE_WIDTH;
+    const size_t size = (size_t)rows * (HWIDTH + MAP_WIDTH + 3 * WIDTH + padding) + NCOEF + 6 * nbd;
+    double *h = malloc(size * sizeof(double));
+    if (!h) return 1;
+    double *grad_map = h + HWIDTH * rows, *value_map = grad_map + (size_t)3 * QA16_DLP_MODES * rows;
+    double *field = value_map + (size_t)3 * SLP_MAP_STRIDE * rows, *phi = field + WIDTH * rows;
+    double *map_g = phi + WIDTH * rows, *field_g = map_g + (size_t)3 * QA16_DLP_MODES * rows;
+    double *coef = field_g + WIDTH * rows, *points = coef + NCOEF, *tangents = points + 3 * nbd;
+    /* GL16 and GL24 fill complete tiles and read edge_values in place. */
+    if (padding) {
+        double *padded = tangents + 3 * nbd;
+        memset(h, 0, (size_t)rows * HWIDTH * sizeof(double));
+        memset(padded, 0, (size_t)rows * VALUE_WIDTH * sizeof(double));
+        for (int k = 0; k < VALUE_WIDTH; ++k)
+            memcpy(padded + k * rows, edge_values + k * nbd, (size_t)nbd * sizeof(double));
+        edge_values = padded;
+    }
+
+    /* edge_terms uses -b.value / R^3 for SLP. Form value(d) - grad(g)
+     * before multiplying the high-degree maps by the 144 shared modes. */
+    derivative_table table;
+    derivative_constants(&table);
+    recover_harmonics_ld(nbd, edge_basis, &table, h, rows);
+    dlp_high_map(rows, h, &table, block, weights_d, coef, grad_map);
+    slp_value_high_map(rows, edge_values, block, weights_d, coef, value_map);
+    dlp_high_map(rows, h, &table, block, weights_g, coef, map_g);
+    for (int c = 0; c < 3; ++c) {
+        double *dst = value_map + (size_t)c * SLP_MAP_STRIDE * rows;
+        const double *src = map_g + (size_t)c * QA16_DLP_MODES * rows;
+        for (int i = 0; i < QA16_DLP_MODES * rows; ++i) dst[i] -= src[i];
+    }
+    for (int64_t i = 0; i < nbd; ++i)
+        for (int c = 0; c < 3; ++c) {
+            points[c * nbd + i] = sxbd[3 * i + c];
+            tangents[c * nbd + i] = dsxbd[3 * i + c];
+        }
+
+    for (int64_t j0 = 0; j0 < m; j0 += QA16_DLP_BATCH) {
+        const int count = m - j0 < QA16_DLP_BATCH ? (int)(m - j0) : QA16_DLP_BATCH;
+        const int pitch = (count + 1) & ~1, cols = 3 * pitch;
+        for (int fit = 0; fit < 2; ++fit) {
+            const double *low = fit == 0 ? low_d : low_g;
+            coefficient_scan scan = {halfword_start(), scan_start()};
+            for (int t = 0; t < count; t += 2) {
+                const double *a = low + (j0 + t) * LOW_STRIDE;
+                const double *b = t + 1 < count ? a + LOW_STRIDE : a;
+                for (int l = 2; l <= QA16_DLP_SPLIT; ++l)
+                    build_degree(l, a, b, &table, coef + t, cols, pitch, &scan, 0);
+            }
+            dlp_product(rows, cols, DLP_LOW_WIDTH, h, coef, cols, fit == 0 ? field : field_g, 0);
+        }
+
+        /* The value product takes the three vector components of degrees
+         * 1:4 in the real and imaginary column order of edge_values. */
+        for (int k = 0; k < SLP_LOW_VALUES; ++k) {
+            double *cr = coef + k * cols, *ci = coef + (SLP_LOW_VALUES + k) * cols;
+            for (int t = 0; t < pitch; ++t) {
+                const double *at = low_d + (j0 + (t < count ? t : count - 1)) * LOW_STRIDE + 8 * (k + 1);
+                for (int c = 0; c < 3; ++c) {
+                    cr[c * pitch + t] = at[2 + 2 * c];
+                    ci[c * pitch + t] = at[3 + 2 * c];
+                }
+            }
+        }
+        dlp_product(rows, cols, SLP_LOW_VALUES, edge_values, coef, cols, phi, 0);
+        dlp_product(rows, cols, SLP_LOW_VALUES, edge_values + (NCOEFF - 1) * rows,
+                    coef + SLP_LOW_VALUES * cols, cols, phi, 1);
+        for (int i = 0; i < cols * rows; ++i) phi[i] -= field_g[i];
+        for (int c = 0; c < 3; ++c) {
+            dlp_product(rows, pitch, QA16_DLP_MODES, grad_map + (size_t)c * QA16_DLP_MODES * rows,
+                        z + j0 * QA16_DLP_MODES, QA16_DLP_BATCH, field + c * pitch * rows, 1);
+            dlp_product(rows, pitch, QA16_DLP_MODES, value_map + (size_t)c * SLP_MAP_STRIDE * rows,
+                        z + j0 * QA16_DLP_MODES, QA16_DLP_BATCH, phi + c * pitch * rows, 1);
+        }
+
+        for (int t = 0; t < count; ++t) {
+            const int64_t j = j0 + t;
+            const double *at = low_d + j * LOW_STRIDE, *f = field + t * rows, *v = phi + t * rows;
+            double linear[3], linear_g[3], unused, gas_g;
+            dlp_linear_terms(at, linear, &unused);
+            dlp_linear_terms(low_g + j * LOW_STRIDE, linear_g, &gas_g);
+            const double constant[3] = {at[2] - linear_g[0], at[4] - linear_g[1], at[6] - linear_g[2]};
+            gas[j] = at[0] + gas_g;
+            /* The K3 projection uses the positive cubic field grad(g) - value(d). */
+            if (f0)
+                for (int c = 0; c < 3; ++c)
+                    for (int i = 0; i < nbd; ++i)
+                        f0[(3 * j + c) * nbd + i] = -v[c * pitch * rows + i];
+            edge_terms(nbd, points, tangents, tx + 3 * j, linear, f, f + pitch * rows, f + 2 * pitch * rows,
+                       constant, v, v + pitch * rows, v + 2 * pitch * rows, g1 + j * nbd, g3 + j * nbd, NULL);
+        }
+    }
+    free(h);
+    return 0;
+}
+
 /* ---- g1, g3 and g5 of the DLP's gradient for one target. ----
  * f[s] and linear + 3s are the three field columns and the degree-one field
  * of coefficient set s: the DLP's for s = 0 and its derivative in target
- * coordinate s for s = 1..3. With t the tangent and b as in edge_terms,
+ * coordinate s for s = 1..3. In the split path uv supplies the high part
+ * of b.f_c as (r.t) (Jr)_c - R^2 (Jt)_c. On mixed GL16 swaps f[1:3]
+ * already includes the high degrees and the corresponding uv rows are zero.
+ * With t the tangent and b as in edge_terms,
  *   g1_c = t.linear_c/R,
  *   g3_c = (b.f_c + r_c t.linear_0 - f_0(c) r.t - t(c) r.f_0 + 2 r_c t.f_0)/R^3,
  *   g5_c = 3 r_c b.f_0/R^5,
  * into g1 + nbd*(c-1), g3 + nbd*(c-1) and g5 + nbd*(c-1). */
-static void gradient_terms(int64_t nbd, const double *s, const double *tangent, const double *target,
-                           const double *linear, const double *f[4][3], double *g1, double *g3, double *g5)
+static inline __attribute__((always_inline))
+void gradient_terms(int64_t nbd, const double *s, const double *tangent, const double *target,
+                    const double *linear, const double *f[4][3], const double *uv, size_t stride,
+                    double *g1, double *g3, double *g5)
 {
     const double *sx = s, *sy = s + nbd, *sz = s + 2 * nbd;
     const double *t1 = tangent, *t2 = tangent + nbd, *t3 = tangent + 2 * nbd;
@@ -478,7 +923,8 @@ static void gradient_terms(int64_t nbd, const double *s, const double *tangent, 
         float64x2_t xx = vmulq_f64(r[0], r[0]), yy = vmulq_f64(r[1], r[1]), zz = vmulq_f64(r[2], r[2]);
         float64x2_t xy = vmulq_f64(r[0], r[1]), xz = vmulq_f64(r[0], r[2]), yz = vmulq_f64(r[1], r[2]);
         float64x2_t xxyy = vaddq_f64(xx, yy);
-        float64x2_t rinv = vdivq_f64(one, vsqrtq_f64(vaddq_f64(xxyy, zz)));
+        const float64x2_t r2 = vaddq_f64(xxyy, zz);
+        float64x2_t rinv = vdivq_f64(one, vsqrtq_f64(r2));
         float64x2_t rinv3 = vmulq_f64(vmulq_f64(rinv, rinv), rinv);
         const float64x2_t e[3] = {
             vaddq_f64(vaddq_f64(vnegq_f64(vmulq_f64(vaddq_f64(yy, zz), t[0])), vmulq_f64(xy, t[1])), vmulq_f64(xz, t[2])),
@@ -496,7 +942,13 @@ static void gradient_terms(int64_t nbd, const double *s, const double *tangent, 
             const float64x2_t dot = vaddq_f64(vaddq_f64(vmulq_n_f64(t[0], l[0]), vmulq_n_f64(t[1], l[1])),
                                               vmulq_n_f64(t[2], l[2]));
             vst1q_f64(g1 + c * nbd + i, vmulq_f64(rinv, dot));
-            float64x2_t value = vaddq_f64(DOT3(e, fc), vmulq_f64(r[c], tl));
+            float64x2_t value = DOT3(e, fc);
+            if (uv) {
+                const double *u = uv + 2 * c * stride + i;
+                const float64x2_t high = vsubq_f64(vmulq_f64(rt, vld1q_f64(u)), vmulq_f64(r2, vld1q_f64(u + stride)));
+                value = vaddq_f64(value, high);
+            }
+            value = vaddq_f64(value, vmulq_f64(r[c], tl));
             value = vsubq_f64(value, vmulq_f64(f0[c], rt));
             value = vsubq_f64(value, vmulq_f64(t[c], rf));
             value = vaddq_f64(value, vmulq_f64(vmulq_f64(two, r[c]), tf));
@@ -519,11 +971,575 @@ static void gradient_terms(int64_t nbd, const double *s, const double *tangent, 
             const double *l = linear + 3 * (c + 1);
             const double fc[3] = {f[c + 1][0][i], f[c + 1][1][i], f[c + 1][2][i]};
             g1[c * nbd + i] = rinv * DOT3(t, l);
-            g3[c * nbd + i] = rinv3 * ((((DOT3(e, fc) + r[c] * tl) - f0[c] * rt) - t[c] * rf) + 2.0 * r[c] * tf);
+            double value = DOT3(e, fc);
+            if (uv) {
+                const double *u = uv + 2 * c * stride + i;
+                value += rt * u[0] - ((xx + yy) + zz) * u[stride];
+            }
+            g3[c * nbd + i] = rinv3 * ((((value + r[c] * tl) - f0[c] * rt) - t[c] * rf) + 2.0 * r[c] * tf);
             g5[c * nbd + i] = 3.0 * r[c] * bf * (rinv3 * rinv * rinv);
         }
 #undef DOT3
     }
+}
+
+/* The weighted pass uses grad H_q / (q-1) for edge degrees q >= 2.
+ * H is packed by degree, with order zero followed by real/imaginary pairs.
+ * Degree one contributes to the linear field separately below. */
+static void dlpn_edge_gradients(int rows, const derivative_table *table, double *h)
+{
+    const size_t stride = (size_t)HWIDTH * rows;
+    for (int q = 2; q < NTERMS; ++q) {
+        const double inv = 1.0 / (q - 1);
+        const double *prev = h + ((q - 1) * (q - 1) - 1) * rows;
+        for (int k = 0; k <= 2 * q; ++k) {
+            const int p = (k + 1) / 2, im = p && !(k & 1);
+            const double axial = inv * table->dz[q][p];
+            const double up = inv * (p ? 1.0 : 2.0) * table->up[q][p];
+            const double down = inv * table->down[q][p];
+            double *dst = h + (q * q - 1 + k) * rows;
+            for (int i = 0; i < rows; ++i) {
+                double x = 0.0, y = 0.0, z = 0.0;
+                if (p < q) x = axial * prev[k * rows + i];
+                if (p + 1 < q) {
+                    y = up * prev[(2 * p + 1 + im) * rows + i];
+                    z = (im ? up : -up) * prev[(2 * p + 2 - im) * rows + i];
+                }
+                if (p == 1) {
+                    if (im) z += down * prev[i];
+                    else y -= down * prev[i];
+                } else if (p > 1) {
+                    y -= down * prev[(2 * p - 3 + im) * rows + i];
+                    z += (im ? down : -down) * prev[(2 * p - 2 - im) * rows + i];
+                }
+                dst[stride + i] = x;
+                dst[2 * stride + i] = y;
+                dst[3 * stride + i] = z;
+            }
+        }
+    }
+}
+
+/* DLPnn stores the leading Cartesian components of each nodal field.
+ * Prefix offsets for F, x,y,z, xx,xy,xz,yy,yz,zz give 3 + 8 + 12 maps.
+ * Linear terms still use all three components of every slot. */
+enum { DLPNN_SLOTS = 10, DLPNN_FIELDS = 23 };
+static const int dlpnn_offset[DLPNN_SLOTS + 1] = {
+    0, 3, 6, 9, 11, 14, 17, 19, 22, DLPNN_FIELDS, DLPNN_FIELDS
+};
+
+/* Build each high-degree coefficient tile once for the base field and
+ * all its scaled derivatives. The four or ten slots share the fitted weights. */
+static inline void dlp_derivative_maps(int slots, int rows, const double *h, const derivative_table *table,
+                                       const qa16_arm_degree_block *block, const double *weights,
+                                       double *coef, double *map)
+{
+    double unit[2][8 * NCOEFF];
+    int degree[QA16_DLP_MODES];
+    for (int d = 0; d < NTERMS - QA16_DLP_SPLIT; ++d)
+        for (int u = d * d; u < (d + 1) * (d + 1); ++u) degree[u] = d;
+
+    for (int u = 0; u < QA16_DLP_MODES; u += 4) {
+        const int top = NTERMS - degree[u];
+        for (int l = QA16_DLP_SPLIT + 1; l <= top; ++l) {
+            const int start = l * (l + 1) / 2;
+            for (int j = 0; j < 4; j += 2) {
+                for (int lane = 0; lane < 2; ++lane) {
+                    const int v = u + j + lane, d = degree[v];
+                    dlp_weight_column(l, d, v - d * d, block + l, weights, unit[lane] + 8 * start);
+                }
+                coefficient_scan scan = {halfword_start(), scan_start()};
+                build_degree(l, unit[0], unit[1], table, coef + j, 12, 4, &scan, 0);
+            }
+        }
+        const int terms = top * top - 1 - DLP_LOW_WIDTH;
+        for (int axis = 0; axis < slots; ++axis) {
+            const int base = slots == DLPNN_SLOTS ? dlpnn_offset[axis] : 3 * axis;
+            const int width = slots == DLPNN_SLOTS ? dlpnn_offset[axis + 1] - base : 3;
+            for (int c = 0; c < width; ++c)
+                dlp_product(rows, 4, terms, h + (size_t)(axis * HWIDTH + DLP_LOW_WIDTH) * rows,
+                            coef + DLP_LOW_WIDTH * 12 + c * 4, 12,
+                            map + (size_t)((base + c) * QA16_DLP_MODES + u) * rows, 0);
+        }
+    }
+}
+
+static void dlpn_high_map(int rows, const double *h, const derivative_table *table,
+                          const qa16_arm_degree_block *block, const double *weights, double *coef, double *map)
+{
+    dlp_derivative_maps(4, rows, h, table, block, weights, coef, map);
+}
+
+/* Displacement columns are packed as Re H_l^0..l followed by Im H_l^1..l. */
+static inline int dlpn_mode(int l, int p, int im)
+{
+    return l * l + p + im * l;
+}
+
+/* Project the high-degree derivative maps once per panel. Each row of J
+ * is one target derivative of the three-component field. For edge point y,
+ * tangent t and displacement X = -target, form U = J(y+X) and V = Jt.
+ * The target loop then needs just these six fields for J[(rr^T-R^2 I)t]. */
+static void dlpn_project_maps(int rows, int nbd, const derivative_table *table, const double *restrict map,
+                              const double *restrict points, const double *restrict tangents, double *restrict projected)
+{
+    enum { MODES = QA16_DLP_MODES, RADIAL = QA16_DLPN_RADIAL_MODES };
+    const size_t stride = (size_t)MODES * rows;
+    for (int axis = 0; axis < 3; ++axis) {
+        const double *jx = map + 3 * (axis + 1) * stride, *jy = jx + stride, *jz = jy + stride;
+        double *u = projected + (size_t)axis * (RADIAL + MODES) * rows, *v = u + (size_t)RADIAL * rows;
+        for (int k = 0; k < MODES; ++k) {
+            for (int i = 0; i < nbd; ++i) {
+                const int idx = k * rows + i;
+                u[idx] = (jx[idx] * points[i] + jy[idx] * points[nbd + i]) + jz[idx] * points[2 * nbd + i];
+                v[idx] = (jx[idx] * tangents[i] + jy[idx] * tangents[nbd + i]) + jz[idx] * tangents[2 * nbd + i];
+            }
+        }
+
+        /* Add JX by raising displacement degree l-1 to l with the transpose
+         * of the harmonic gradient. The factor l/(l+1) converts between the
+         * weighted LocLoc modes. Degree one precedes the derivative table.
+         * The extra degree in u starts at zero in the panel scratch. */
+        for (int l = 1; l <= NTERMS - QA16_DLP_SPLIT; ++l) {
+            const int d = l - 1;
+            const double scale = (double)l / ((l + 1) * (2 * l - 1));
+            for (int p = 0; p <= l; ++p) {
+                for (int im = 0; im <= (p != 0); ++im) {
+                    double *out = u + dlpn_mode(l, p, im) * rows;
+                    if (p < l) {
+                        const double a = scale * (l == 1 ? 1.0 : table->dz[l][p]);
+                        const double *x = jx + dlpn_mode(d, p, im) * rows;
+                        for (int i = 0; i < rows; ++i) out[i] += a * x[i];
+                    }
+                    if (p + 1 < l) {
+                        const double a = scale * table->up[l][p];
+                        const double *y = jy + dlpn_mode(d, p + 1, im) * rows;
+                        const double *z = jz + dlpn_mode(d, p + 1, 1 - im) * rows;
+                        if (im) {
+                            for (int i = 0; i < rows; ++i) out[i] += a * (y[i] - z[i]);
+                        } else {
+                            for (int i = 0; i < rows; ++i) out[i] += a * (y[i] + z[i]);
+                        }
+                    }
+                    if (p == 1) {
+                        const double a = -scale * (l == 1 ? sqrt(2.0) : 2 * table->down[l][1]);
+                        const double *in = (im ? jz : jy) + d * d * rows;
+                        for (int i = 0; i < rows; ++i) out[i] += a * in[i];
+                    } else if (p > 1) {
+                        const double a = scale * table->down[l][p];
+                        const double *y = jy + dlpn_mode(d, p - 1, im) * rows;
+                        const double *z = jz + dlpn_mode(d, p - 1, 1 - im) * rows;
+                        if (im) {
+                            for (int i = 0; i < rows; ++i) out[i] -= a * (y[i] + z[i]);
+                        } else {
+                            for (int i = 0; i < rows; ++i) out[i] += a * (z[i] - y[i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* A full GL16 edge by eight targets uses two 12x4 tiles and one 4x8.
+ * A short batch has an even pitch and the same eight-lane mode stride. */
+static inline __attribute__((always_inline))
+void dlpn_gl16_tile(const double *a, int rows, int pitch, int terms, const double *modes, double *out, int ld)
+{
+    enum { BATCH = QA16_DLP_BATCH };
+    _Static_assert(BATCH == 8, "GL16 DLPn tiles require eight target lanes");
+    if (pitch == 8) {
+        qa16_neon_tile(6, 4, terms, a, rows, modes, BATCH, out, ld);
+        qa16_neon_tile(6, 4, terms, a, rows, modes + 4, BATCH, out + 4 * ld, ld);
+        qa16_neon_tile(2, 8, terms, a + 12, rows, modes, BATCH, out + 12, ld);
+    } else {
+        for (int i = 0; i < 16; i += 8) {
+            if (pitch == 6) qa16_neon_tile(4, 6, terms, a + i, rows, modes, BATCH, out + i, ld);
+            if (pitch == 4) qa16_neon_tile(4, 4, terms, a + i, rows, modes, BATCH, out + i, ld);
+            if (pitch == 2) qa16_neon_tile(4, 2, terms, a + i, rows, modes, BATCH, out + i, ld);
+        }
+    }
+}
+
+/* Ordinary edges use the six projections Jr and Jt. On a swapped edge
+ * both b.J and the SSQ correction need the same unprojected derivatives.
+ * Add them to the low field once and zero the unused projections. */
+static void dlpn_mixed_high(int mask, int rows, int pitch, const double *map, const double *projected,
+                            const double *modes, double *uv, double *field)
+{
+    enum { MODES = QA16_DLP_MODES, RADIAL = QA16_DLPN_RADIAL_MODES, PAIR = RADIAL + MODES };
+    for (int e = 0; e < 3; ++e) {
+        const int edge = 16 * e;
+        if (!(mask & (1 << e))) {
+            for (int c = 0; c < 6; ++c) {
+                const double *a = projected + ((c / 2) * PAIR + (c % 2) * RADIAL) * rows + edge;
+                dlpn_gl16_tile(a, rows, pitch, c % 2 ? MODES : RADIAL, modes,
+                               uv + c * pitch * rows + edge, rows);
+            }
+            continue;
+        }
+        for (int c = 0; c < 6 * pitch; ++c) memset(uv + c * rows + edge, 0, 16 * sizeof(double));
+
+        /* The harmonic gradient and its cross product with a constant
+         * are divergence-free degree by degree. Jzz = -Jxx - Jyy. */
+        double buf[16 * QA16_DLP_BATCH];
+        for (int h = 0; h < 8; ++h) {
+            double *out = field + (3 + h) * pitch * rows + edge;
+            const double *a = map + (3 + h) * MODES * rows + edge;
+            dlpn_gl16_tile(a, rows, pitch, MODES, modes, buf, 16);
+            for (int t = 0; t < pitch; ++t) {
+                for (int k = 0; k < 16; k += 2) {
+                    double *dst = out + t * rows + k;
+                    const float64x2_t y = vld1q_f64(buf + t * 16 + k);
+                    vst1q_f64(dst, vaddq_f64(vld1q_f64(dst), y));
+                    if (h == 0 || h == 4) {
+                        double *zz = dst + (8 - h) * pitch * rows;
+                        vst1q_f64(zz, vsubq_f64(vld1q_f64(zz), y));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Only swapped edges need the unprojected high derivative field dotted
+ * with delta T. Interpolating the six radial/tangent products to z would
+ * interpolate geometry and field together. Reuse the pre-projection maps
+ * and weighted displacement modes, gathering six active targets per tile. */
+static void dlpn_ssq_high(int64_t m, int g, int rows, const int64_t *ids, const double *weights,
+                          const double *map, const double *z_w, double *sum)
+{
+    enum { N = 6, MODES = QA16_DLP_MODES, BATCH = QA16_DLP_BATCH };
+    double modes[MODES * N], tile[8 * N];
+    for (int e = 0; e < 3; ++e) {
+        for (int64_t next = 0; next < m;) {
+            const double *w[N];
+            int64_t target[N];
+            int n = 0;
+            while (next < m && n < N) {
+                const int64_t j = next++, id = ids[3*j + e];
+                if (!id) continue;
+                target[n] = j;
+                w[n] = weights + (id-1)*12*g;
+                const double *z = z_w + (j - j%BATCH)*QA16_DLPN_RADIAL_MODES + j%BATCH;
+                for (int k = 0; k < MODES; ++k) modes[N*k+n] = z[BATCH*k];
+                ++n;
+            }
+            if (!n) break;
+            for (int k = 0; k < MODES && n < N; ++k)
+                for (int t = n; t < N; ++t) modes[N*k+t] = 0;
+            for (int c = 0; c < 3; ++c) {
+                float64x2_t acc[N] = {0};
+                for (int v = 0; v < 3; ++v) {
+                    const double *a = map + (size_t)(3*(c+1)+v)*MODES*rows + e*g;
+                    for (int i = 0; i < g; i += 8) {
+                        qa16_neon_tile(4, N, MODES, a+i, rows, modes, N, tile, 8);
+                        for (int t = 0; t < n; ++t)
+                            for (int k = 0; k < 8; k += 2)
+                                acc[t] = vfmaq_f64(acc[t], vld1q_f64(tile+8*t+k), vld1q_f64(w[t]+v*g+i+k));
+                    }
+                }
+                for (int t = 0; t < n; ++t) sum[3*target[t]+c] += vaddvq_f64(acc[t]);
+            }
+        }
+    }
+}
+
+int qa16_arm_dlpn_split_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                             const double *dsxbd, const double *edge_basis, const double *low, const double *low_w,
+                             const double *z, const double *z_w, const qa16_arm_degree_block *block,
+                             const double *weights, double *g1, double *g3, double *g5, double *gas, double *f0,
+                             const int64_t *ssq_id, const double *ssq_weights,
+                             const double *ssq_linear, double *ssq_sum,
+                             const qa16_arm_dlpn_batch *batches)
+{
+    enum { LOW_STRIDE = 8 * QA16_DLP_LOW, MODES = QA16_DLP_MODES, BATCH = QA16_DLP_BATCH, NCOEF = 12 * HWIDTH };
+    enum { RADIAL = QA16_DLPN_RADIAL_MODES, PAIR = RADIAL + MODES };
+    _Static_assert(NCOEF >= 3 * BATCH * DLP_LOW_WIDTH, "insufficient low-degree scratch");
+    if (ssq_sum && (!ssq_id || !ssq_linear || (nbd != 48 && nbd != 72))) return 1;
+    if (ssq_sum && !ssq_weights) {
+        for (int64_t j = 0; j < 3*m; ++j) if (ssq_id[j]) return 1;
+    }
+    if (nbd < 0 || nbd > INT_MAX / HWIDTH - 11) return 1;
+    const int rows = ((int)nbd + 11) / 12 * 12;
+    const size_t size = (size_t)rows * (4 * HWIDTH + 12 * MODES + 18 * BATCH + 3 * PAIR) + NCOEF + 6 * nbd;
+    double *h = calloc(size, sizeof(double));
+    if (!h) return 1;
+    double *map = h + (size_t)4 * HWIDTH * rows, *field = map + (size_t)12 * MODES * rows;
+    double *uv = field + 12 * BATCH * rows, *projected = uv + 6 * BATCH * rows;
+    double *coef = projected + (size_t)3 * PAIR * rows, *points = coef + NCOEF, *tangents = points + 3 * nbd;
+    derivative_table table;
+    derivative_constants(&table);
+    if (nbd) {
+        recover_harmonics_ld(nbd, edge_basis, &table, h, rows);
+        dlpn_edge_gradients(rows, &table, h);
+        dlpn_high_map(rows, h, &table, block, weights, coef, map);
+        for (int64_t i = 0; i < nbd; ++i)
+            for (int c = 0; c < 3; ++c) {
+                points[c * nbd + i] = sxbd[3 * i + c];
+                tangents[c * nbd + i] = dsxbd[3 * i + c];
+            }
+        dlpn_project_maps(rows, (int)nbd, &table, map, points, tangents, projected);
+    }
+
+    for (int64_t j0 = 0; j0 < m; j0 += BATCH) {
+        const qa16_arm_dlpn_batch *batch = batches ? batches + j0 / BATCH : NULL;
+        const int mask = batch ? batch->mask : 0;
+        const int count = batch ? batch->count : (m - j0 < BATCH ? (int)(m - j0) : BATCH);
+        const int pitch = (count + 1) & ~1, cols = 3 * pitch;
+        for (int pass = 0; pass < 2; ++pass) {
+            const double *at = pass ? low_w : low;
+            const double *modes = pass ? z_w + j0 * RADIAL : z + j0 * MODES;
+            coefficient_scan scan = {halfword_start(), scan_start()};
+            for (int t = 0; t < count; t += 2) {
+                const double *a = at + (j0 + t) * LOW_STRIDE, *b = t + 1 < count ? a + LOW_STRIDE : a;
+                for (int l = 2; l <= QA16_DLP_SPLIT; ++l)
+                    build_degree(l, a, b, &table, coef + t, cols, pitch, &scan, 0);
+            }
+            /* Pass zero forms F. Pass one skips the three degree-one modes
+             * and forms its three target derivatives from the weighted fit. */
+            const int skip = pass ? 3 : 0;
+            for (int axis = pass; axis < (pass ? 4 : 1); ++axis) {
+                double *out = field + axis * cols * rows;
+                dlp_product(rows, cols, DLP_LOW_WIDTH - skip, h + (size_t)(axis * HWIDTH + skip) * rows,
+                            coef + skip * cols, cols, out, 0);
+                if (!pass) {
+                    for (int c = 0; c < 3; ++c)
+                        dlp_product(rows, pitch, MODES, map + (size_t)c * MODES * rows,
+                                    modes, BATCH, out + c * pitch * rows, 1);
+                } else if (!mask) {
+                    const double *u = projected + (size_t)(axis - 1) * PAIR * rows;
+                    double *pair = uv + 2 * (axis - 1) * pitch * rows;
+                    dlp_product(rows, pitch, RADIAL, u, modes, BATCH, pair, 0);
+                    dlp_product(rows, pitch, MODES, u + RADIAL * rows, modes, BATCH, pair + pitch * rows, 0);
+                }
+            }
+        }
+
+        if (mask) dlpn_mixed_high(mask, rows, pitch, map, projected, z_w + j0 * RADIAL, uv, field);
+
+        /* The first three rows left in coef are the weighted degree-one
+         * field. Its Cartesian derivatives give dL, whose antisymmetric part gives dgas. */
+        const double scale[3] = {1.0, -sqrt(0.5), sqrt(0.5)};
+        for (int t = 0; t < count; ++t) {
+            const int64_t lane = j0 + t;
+            const int64_t j = batch ? batch->target[t] : lane;
+            double linear[12], *gas_j = gas + 4 * j;
+            dlp_linear_terms(low + lane * LOW_STRIDE, linear, gas_j);
+            for (int axis = 0; axis < 3; ++axis)
+                for (int c = 0; c < 3; ++c)
+                    linear[3 + 3 * axis + c] = scale[axis] * coef[axis * cols + c * pitch + t];
+            for (int c = 0; c < 3; ++c) {
+                const int a = (c + 1) % 3, b = (c + 2) % 3;
+                gas_j[c + 1] = linear[3 + 3 * b + a] - linear[3 + 3 * a + b];
+            }
+            if (!nbd) continue;
+            const double *f[4][3];
+            for (int c = 0; c < 3; ++c) {
+                for (int axis = 0; axis < 4; ++axis)
+                    f[axis][c] = field + (axis * cols + c * pitch + t) * rows;
+                if (f0) memcpy(f0 + (3 * j + c) * nbd, f[0][c], (size_t)nbd * sizeof(double));
+            }
+            if (ssq_sum) {
+                const int g = (int)nbd / 3;
+                for (int c = 0; c < 3; ++c) {
+                    const double *u = ssq_linear + 9*j + 3*c;
+                    double val = u[0]*linear[0] + u[1]*linear[1] + u[2]*linear[2];
+                    float64x2_t acc = vdupq_n_f64(0.);
+                    for (int e = 0; e < 3; ++e) {
+                        const int64_t id = ssq_id[3*j+e];
+                        if (!id) continue;
+                        const double *w = ssq_weights + (id-1)*12*g;
+                        for (int v = 0; v < 3; ++v) {
+                            const double *dt = w + v*g, *dd = dt + 3*(c+1)*g;
+                            for (int k = 0; k < g; k += 2) {
+                                acc = vfmaq_f64(acc, vld1q_f64(dt+k), vld1q_f64(f[c+1][v]+e*g+k));
+                                acc = vfmaq_f64(acc, vld1q_f64(dd+k), vld1q_f64(f[0][v]+e*g+k));
+                            }
+                        }
+                    }
+                    ssq_sum[3*j+c] = val + vaddvq_f64(acc);
+                }
+            }
+            gradient_terms(nbd, points, tangents, tx + 3 * j, linear, f, uv + t * rows, pitch * rows,
+                           g1 + 3 * j * nbd, g3 + 3 * j * nbd, g5 + 3 * j * nbd);
+        }
+    }
+    if (ssq_sum && !batches) dlpn_ssq_high(m, (int)nbd/3, rows, ssq_id, ssq_weights, map, z_w, ssq_sum);
+    free(h);
+    return 0;
+}
+
+/* The geometry weights are contiguous triples. The three field components
+ * are either contiguous (linear) or separated by a batch of edge columns. */
+static inline double dlpnn_dot(const double *w, const double *f, int stride)
+{
+    return (w[0] * f[0] + w[1] * f[stride]) + w[2] * f[2 * stride];
+}
+
+static inline float64x2_t dlpnn_dot_pair(const float64x2_t *w, const float64x2_t *f)
+{
+    return (w[0] * f[0] + w[1] * f[1]) + w[2] * f[2];
+}
+
+int qa16_arm_dlpnn_split_edge(int64_t m, int64_t nbd, const double *edge_basis, int64_t pitch,
+                              const double *low, const double *z, const qa16_arm_degree_block *block,
+                              const double *weights, const double *la, const double *mu, double *line, double *gas)
+{
+    enum { BATCH = QA16_DLP_BATCH, MODES = QA16_DLP_MODES, LOW = 8 * QA16_DLP_LOW,
+           COLS = 3 * BATCH, SLOTS = DLPNN_SLOTS };
+    enum { DX = 1, DY, DZ, DXX, DXY, DXZ, DYY, DYZ, DZZ };
+    if (nbd <= 0 || nbd > INT_MAX / HWIDTH - 11) return 1;
+    const int rows = ((int)nbd + 11) / 12 * 12;
+    const size_t stride = (size_t)HWIDTH * rows;
+    const size_t map_size = (size_t)DLPNN_FIELDS * MODES * rows;
+    const size_t size = SLOTS * stride + map_size + HWIDTH * COLS + (size_t)SLOTS * COLS * rows;
+    double *h = calloc(size, sizeof(double));
+    if (!h) return 1;
+    double *map = h + SLOTS * stride, *coef = map + map_size;
+    double *field = coef + HWIDTH * COLS;
+    derivative_table table;
+    derivative_constants(&table);
+    recover_harmonics_ld(nbd, edge_basis, &table, h, rows);
+    dlpn_edge_gradients(rows, &table, h);
+
+    /* Differentiate grad H_q/(q-1) once more for Hess H_q/((q-1)(q-2)).
+     * Seed grad H_1 explicitly. It also supplies the constant Hess H_2
+     * needed for the linear terms. Borrow map until the panel maps are built. */
+    const double scale[3] = {1.0, -sqrt(0.5), sqrt(0.5)};
+    const int slot[3][3] = {{DXX,DXY,DXZ}, {DXY,DYY,DYZ}, {DXZ,DYZ,DZZ}};
+    const int xslot[6] = {DX,DX,DX,DY,DY,DZ}, yslot[6] = {DX,DY,DZ,DY,DZ,DZ};
+    for (int i = 0; i < 3; ++i) {
+        double *grad = h + (1 + i) * stride;
+        for (int k = 0; k < rows; ++k) grad[i * rows + k] = scale[i];
+        memcpy(map, grad, stride * sizeof(double));
+        dlpn_edge_gradients(rows, &table, map);
+        for (int j = i; j < 3; ++j)
+            memcpy(h + slot[i][j] * stride, map + (1 + j) * stride, stride * sizeof(double));
+    }
+    dlp_derivative_maps(SLOTS, rows, h, &table, block, weights, coef, map);
+
+    /* Slots are value, x,y,z, xx,xy,xz,yy,yz,zz. After p derivatives,
+     * edge degrees q>p contribute to the nodal field. The 2p+1 modes
+     * at q=p give the constant field contracted with la instead of mu. */
+    const int first[4] = {0, 1, 4, SLOTS}, skip[3] = {0, 3, 8};
+    const int component_stride = BATCH * rows, field_stride = COLS * rows;
+    for (int64_t j0 = 0; j0 < m; j0 += BATCH) {
+        const int count = m - j0 < BATCH ? (int)(m - j0) : BATCH;
+        double linear[BATCH][SLOTS][3];
+        for (int pass = 0; pass < 3; ++pass) {
+            const int64_t offset = pass * pitch + j0;
+            const double *at = low + offset * LOW, *modes = z + offset * MODES;
+            coefficient_scan scan = {halfword_start(), scan_start()};
+            for (int t = 0; t < BATCH; t += 2)
+                for (int l = pass == 2 ? 3 : 2; l <= QA16_DLP_SPLIT; ++l)
+                    build_degree(l, at + t * LOW, at + (t + 1) * LOW, &table, coef + t, COLS, BATCH, &scan, 0);
+
+            const int k0 = skip[pass];
+            for (int s = first[pass]; s < first[pass + 1]; ++s) {
+                const int base = dlpnn_offset[s], width = dlpnn_offset[s + 1] - base;
+                double *out = field + s * field_stride;
+                const double *hs = h + s * stride;
+                dlp_product(rows, width * BATCH, DLP_LOW_WIDTH - k0, hs + k0 * rows, coef + k0 * COLS, COLS, out, 0);
+                for (int c = 0; c < width; ++c)
+                    dlp_product(rows, BATCH, MODES, map + (size_t)(base + c) * MODES * rows,
+                                modes, BATCH, out + c * component_stride, 1);
+                for (int t = 0; t < count; ++t) {
+                    if (!pass) {
+                        dlp_linear_terms(at + t * LOW, linear[t][0], gas + SLOTS * (j0 + t));
+                        continue;
+                    }
+                    for (int c = 0; c < 3; ++c) {
+                        double value = 0.0;
+                        for (int k = skip[pass - 1]; k < k0; ++k)
+                            value += coef[k * COLS + c * BATCH + t] * hs[k * rows];
+                        linear[t][s][c] = value;
+                    }
+                }
+            }
+        }
+
+        /* div F = 0 and its three derivatives recover four components.
+         * Each F_c is harmonic, so F_c,zz = -F_c,xx - F_c,yy. */
+        for (int p = 0; p < component_stride; p += 2) {
+#define LOAD_FIELD(s,c) vld1q_f64(field + (s) * field_stride + (c) * component_stride + p)
+#define STORE_FIELD(s,c,v) vst1q_f64(field + (s) * field_stride + (c) * component_stride + p, (v))
+            STORE_FIELD(DZ, 2, -(LOAD_FIELD(DX, 0) + LOAD_FIELD(DY, 1)));
+            STORE_FIELD(DXZ, 2, -(LOAD_FIELD(DXX, 0) + LOAD_FIELD(DXY, 1)));
+            STORE_FIELD(DYZ, 2, -(LOAD_FIELD(DXY, 0) + LOAD_FIELD(DYY, 1)));
+            const float64x2_t trace_xy = LOAD_FIELD(DXX, 2) + LOAD_FIELD(DYY, 2);
+            STORE_FIELD(DYZ, 1, trace_xy - LOAD_FIELD(DXZ, 0));
+            STORE_FIELD(DZZ, 0, -(LOAD_FIELD(DXX, 0) + LOAD_FIELD(DYY, 0)));
+            STORE_FIELD(DZZ, 1, -(LOAD_FIELD(DXX, 1) + LOAD_FIELD(DYY, 1)));
+            STORE_FIELD(DZZ, 2, -trace_xy);
+#undef STORE_FIELD
+#undef LOAD_FIELD
+        }
+
+        for (int t = 0; t < count; ++t) {
+            const int64_t j = j0 + t;
+            const double (*l)[3] = linear[t];
+            const double *la0 = la + 3 * SLOTS * j, *mu0 = mu + 3 * SLOTS * nbd * j;
+            double *g = gas + SLOTS * j;
+            double sums[6];
+            /* grad gas = -curl L. Differentiate the same identity for
+             * each Hessian component, keeping both diagonal cross terms. */
+            for (int v = 0; v < 3; ++v) {
+                const int a = (v + 1) % 3, b = (v + 2) % 3;
+                g[1 + v] = l[1 + b][a] - l[1 + a][b];
+                for (int u = 0; u <= v; ++u) {
+                    const int s = slot[u][v], x = 1 + u, y = 1 + v;
+                    g[s] = l[slot[u][b]][a] - l[slot[u][a]][b];
+                    sums[s - DXX] = dlpnn_dot(la0, l[s], 1) + dlpnn_dot(la0 + 3 * s, l[0], 1)
+                                  + dlpnn_dot(la0 + 3 * x, l[y], 1) + dlpnn_dot(la0 + 3 * y, l[x], 1);
+                }
+            }
+
+            /* Pair adjacent nodes. Transpose their weights into the same
+             * lanes as the fields, then reuse both across all six entries.
+             * Add the four product-rule terms in node order. */
+            int k = 0;
+            for (; k + 1 < nbd; k += 2) {
+                const double *w = mu0 + 3 * SLOTS * k, *f = field + t * rows + k;
+                float64x2_t vw[3 * SLOTS], vf[3 * SLOTS];
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 3 * SLOTS; c += 2) {
+                    const float64x2_t w0 = vld1q_f64(w + c), w1 = vld1q_f64(w + 3 * SLOTS + c);
+                    vw[c] = vzip1q_f64(w0, w1);
+                    vw[c + 1] = vzip2q_f64(w0, w1);
+                    vf[c] = vld1q_f64(f + c * component_stride);
+                    vf[c + 1] = vld1q_f64(f + (c + 1) * component_stride);
+                }
+                #pragma clang loop unroll(full)
+                for (int q = 0; q < 6; ++q) {
+                    const int s = DXX + q, x = xslot[q], y = yslot[q];
+                    const float64x2_t a = dlpnn_dot_pair(vw, vf + 3 * s);
+                    const float64x2_t b = dlpnn_dot_pair(vw + 3 * s, vf);
+                    const float64x2_t c = dlpnn_dot_pair(vw + 3 * x, vf + 3 * y);
+                    const float64x2_t d = dlpnn_dot_pair(vw + 3 * y, vf + 3 * x);
+                    for (int lane = 0; lane < 2; ++lane) {
+                        sums[q] += a[lane];
+                        sums[q] += b[lane];
+                        sums[q] += c[lane];
+                        sums[q] += d[lane];
+                    }
+                }
+            }
+            if (k < nbd) {
+                const double *w = mu0 + 3 * SLOTS * k, *f = field + t * rows + k;
+                for (int q = 0; q < 6; ++q) {
+                    const int s = DXX + q, x = xslot[q], y = yslot[q];
+                    sums[q] += dlpnn_dot(w, f + s * field_stride, component_stride);
+                    sums[q] += dlpnn_dot(w + 3 * s, f, component_stride);
+                    sums[q] += dlpnn_dot(w + 3 * x, f + y * field_stride, component_stride);
+                    sums[q] += dlpnn_dot(w + 3 * y, f + x * field_stride, component_stride);
+                }
+            }
+            memcpy(line + 6 * j, sums, sizeof(sums));
+        }
+    }
+    free(h);
+    return 0;
 }
 
 /* Returns 0 after writing g1 and g3, or 1 without a usable result when any
@@ -610,8 +1626,8 @@ int qa16_arm_edge_fields(int64_t m, const double *tx, int64_t nbd, const double 
                 const double *f[4][3];
                 for (int set = 0; set < 4; ++set)
                     for (int c = 0; c < 3; ++c) f[set][c] = field + (c * pitch + t + set) * nbd;
-                gradient_terms(nbd, points, tangents, tx + 3 * j, linear + 12 * j, f, g1 + 3 * j * nbd,
-                               g3 + 3 * j * nbd, g5 + 3 * j * nbd);
+                gradient_terms(nbd, points, tangents, tx + 3 * j, linear + 12 * j, f, NULL, 0,
+                               g1 + 3 * j * nbd, g3 + 3 * j * nbd, g5 + 3 * j * nbd);
                 for (int c = 0; c < 3; ++c) memcpy(f0 + (3 * j + c) * nbd, f[0][c], sizeof(double) * (size_t)nbd);
             }
             continue;

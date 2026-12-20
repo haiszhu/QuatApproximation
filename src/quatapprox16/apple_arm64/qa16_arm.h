@@ -43,6 +43,95 @@ void qa16_arm_gemm(int64_t M, int64_t N, int64_t K, const double *A, int64_t lda
  * the Fortran range guard. SLP and target derivatives require SME. */
 void qa16_arm_translate(int64_t m, const double *tx, const double *a, double *at, int slp, int gradient);
 
+/* Scalar DLP on NEON. work is the caller's complex (4,153,m) scratch.
+ * The split stores only the low coefficients and the target harmonics. */
+int qa16_arm_dlp_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                                const double *dsxbd, const double *edge_basis, const double *a,
+                                double *g1, double *g3, double *gas, double *work, double *f0);
+
+/* DLPn on NEON. Both passes fit in the DLP scratch. The three integrands
+ * and f0 have shape (nbd,3,m), and gas holds the value and gradient (4,m). */
+int qa16_arm_dlpn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                                 const double *dsxbd, const double *edge_basis, const double *a,
+                                 double *g1, double *g3, double *g5, double *gas, double *work, double *f0);
+
+/* Additional SSQ weights are packed only for nonreal roots. ids(3,m) holds
+ * one-based slots (zero skips the edge), weights(g,3,0:3,slots) stores delta T
+ * and the three rows of delta D. linear(3,3,m) stores delta U transposed. */
+int qa16_arm_dlpn_translate_edge_ssq(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                                     const double *dsxbd, const double *edge_basis, const double *a,
+                                     double *g1, double *g3, double *g5, double *gas, double *work, double *f0,
+                                     const int64_t *ssq_id, const double *ssq_weights,
+                                     const double *ssq_linear, double *ssq_sum);
+
+/* DLPnn on NEON. la(3,0:9,m) and mu(3,0:9,nbd,m) weight the linear
+ * and higher fields. line(6,m) is ordered xx,xy,xz,yy,yz,zz. gas(0:9,m)
+ * holds the angular coefficient, its gradient and its Hessian. */
+int qa16_arm_dlpnn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *edge_basis,
+                                  const double *a, const double *la, const double *mu, double *line, double *gas);
+
+/* NEON SLPn uses the same work layout. g1 and g3 have shape (nbd,4,m),
+ * gas has shape (4,m), and optional f0 stores the four fields per node. */
+int qa16_arm_slpn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                                 const double *dsxbd, const double *edge_basis, const double *a,
+                                 double *g1, double *g3, double *gas, double *work, double *f0);
+
+/* Scalar SLP on NEON. Both fits share the displacement harmonics.
+ * Optional f0(nbd,3,m) holds the combined field for the K3 projection. */
+int qa16_arm_slp_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                                const double *dsxbd, const double *edge_basis, const double *edge_values,
+                                const double *d, const double *g, double *g1, double *g3, double *gas,
+                                double *work, double *f0);
+
+/* Internal interface between translation.c and edge_integrand.c. */
+enum {
+    QA16_DLP_SPLIT = 4,
+    QA16_DLP_LOW = (QA16_DLP_SPLIT + 1) * (QA16_DLP_SPLIT + 2) / 2,
+    QA16_DLP_MODES = (16 - QA16_DLP_SPLIT) * (16 - QA16_DLP_SPLIT),
+    /* The DLPn radial projection multiplies by one displacement coordinate. */
+    QA16_DLPN_RADIAL_MODES = (16 - QA16_DLP_SPLIT + 1) * (16 - QA16_DLP_SPLIT + 1),
+    QA16_DLP_BATCH = 8
+};
+typedef struct {
+    int real_rows, real_terms, imag_rows, imag_terms;
+    int64_t real_offset, imag_offset;
+} qa16_arm_degree_block;
+
+int qa16_arm_dlp_split_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                            const double *dsxbd, const double *edge_basis, const double *low, const double *z,
+                            const qa16_arm_degree_block *block, const double *weights,
+                            double *g1, double *g3, double *gas, double *f0);
+
+/* Optional ordering for the GL16 DLPn forward contraction. Bit e marks
+ * an SSQ correction on edge e for every live lane of the batch. */
+typedef struct {
+    int64_t target[QA16_DLP_BATCH];
+    int mask, count;
+} qa16_arm_dlpn_batch;
+
+int qa16_arm_dlpn_split_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                             const double *dsxbd, const double *edge_basis, const double *low, const double *low_w,
+                             const double *z, const double *z_w, const qa16_arm_degree_block *block,
+                             const double *weights, double *g1, double *g3, double *g5, double *gas, double *f0,
+                             const int64_t *ssq_id, const double *ssq_weights,
+                             const double *ssq_linear, double *ssq_sum,
+                             const qa16_arm_dlpn_batch *batches);
+
+int qa16_arm_dlpnn_split_edge(int64_t m, int64_t nbd, const double *edge_basis, int64_t pitch,
+                              const double *low, const double *z, const qa16_arm_degree_block *block,
+                              const double *weights, const double *la, const double *mu, double *line, double *gas);
+
+int qa16_arm_slpn_split_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                             const double *dsxbd, const double *edge_basis, const double *low, const double *z,
+                             const qa16_arm_degree_block *block, const double *weights,
+                             double *g1, double *g3, double *gas, double *f0);
+
+int qa16_arm_slp_split_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
+                            const double *dsxbd, const double *edge_basis, const double *edge_values,
+                            const double *low_d, const double *low_g, const double *z,
+                            const qa16_arm_degree_block *block, const double *weights_d, const double *weights_g,
+                            double *g1, double *g3, double *gas, double *f0);
+
 /* Quaternion LU of lu(n,n,4) as quaternion_factor in quaternion_lu.f90, with
  * Fortran pivot numbering. Returns the Fortran info, or -1 without changing lu
  * when lu has a nonfinite entry. */
@@ -53,8 +142,18 @@ int qa16_arm_quaternion_factor(int32_t n, double *lu, int32_t *pivots, int32_t b
  * nonzero for the DLP's target gradient, moments(4,153,0:3,m) and
  * omega(m,136,4,3). */
 void qa16_arm_omegasdlp(int64_t m, const double *tx, const double *moments, double *omega, int slp, int gradient);
+/* DLPn NEON backward LocLoc for complex moments(4,153,0:3,m) and real rows(m,136,4,3). */
+void qa16_arm_dlpn_backward(int64_t m, const double *tx, const double *moments, double *rows);
+/* Ten complex moment sets (4,153,0:9,m) to six real rows (m,136,4,6). */
+void qa16_arm_dlpnn_backward(int64_t m, const double *tx, const double *moments, double *rows);
 /* quaternion_solve_adjoint in quaternion_lu.f90 for rhs(n,4). */
 void qa16_arm_quaternion_solve_adjoint(int32_t n, const double *lu, const int32_t *pivots, double *rhs);
+/* NEON solve on [first,last) of lu(136,136,4) and rhs(136,136,4).
+ * A null inverse selects unit lower. Upper uses inverse(4,last-first). */
+void qa16_arm_quaternion_leaf(int32_t first, int32_t last, const double *lu, double *rhs, const double *inverse);
+/* Pack A+B and A-B together, from leading dimension ld to ldp. */
+void qa16_arm_pack_pair(int32_t rows, int32_t cols, int32_t ld, int32_t ldp, const double *a, const double *b,
+                        double *plus, double *minus);
 /* quaternion_solve for nrhs right-hand sides rhs(nrhs,n,4) on SME. */
 void qa16_arm_quaternion_solve(int32_t n, int32_t nrhs, const double *lu, const int32_t *pivots, double *rhs);
 
@@ -66,6 +165,20 @@ void qa16_arm_build_matrix(const double *sx, double *md);
 
 /* qa16_lap3ddlp_build_edge_gradients_r64 for sxbd(3,nbd) into fbd(3,153,nbd) complex. */
 void qa16_arm_edge_gradients(int64_t nbd, const double *sxbd, double *fbd);
+
+/* Scalar DLP on NEON. Recover H(nbd,255) from the packed gradients, then
+ * map H^T W(255,3,m) to rows 4:153 of the complex moments(4,153,m). */
+void qa16_arm_edge_harmonics(int64_t nbd, const double *edge_basis, double *harmonics);
+void qa16_arm_dlp_edge_moments(int64_t m, const double *product, double *moments);
+
+/* Transpose the same edge derivatives and immediately translate back to
+ * omega(m,136,4). The complex low(4,3,m) supplies degrees zero and one. */
+void qa16_arm_dlp_edge_translate(int64_t m, const double *tx, const double *product, const double *low, double *omega);
+
+/* Interleaved alpha and chi products (288,3,2,m) and complex low(4,3,2,m).
+ * Each translated output has shape (m,136,4). */
+void qa16_arm_slp_edge_translate(int64_t m, const double *tx, const double *product, const double *low,
+                                 double *alpha, double *chi);
 
 /* Edge integrand g1 and g3 of the DLP (components 1), of the SLP when
  * edge_values and constant are given, or the DLP's four quaternion components

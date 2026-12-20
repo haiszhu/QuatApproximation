@@ -7,11 +7,24 @@ module quaternion_edge_integrands_mod
 #endif
 #ifdef QUATAPPROX16_APPLE_ARM64
   use qa16_arm_mod, only: qa16_arm_sme_available, qa16_arm_edge_fields, qa16_arm_edge_gradients, qa16_arm_gemm
+  use qa16_arm_mod, only: qa16_arm_edge_harmonics, qa16_arm_dlp_edge_moments
+  use qa16_arm_mod, only: qa16_arm_dlp_translate_edge, qa16_arm_dlp_edge_translate
+  use qa16_arm_mod, only: qa16_arm_dlpn_translate_edge
+  use qa16_arm_mod, only: qa16_arm_slpn_translate_edge
+  use qa16_arm_mod, only: qa16_arm_slp_translate_edge, qa16_arm_slp_edge_translate
 #endif
   implicit none
   private
   public :: qa16_lap3ddlp_edge_integrand_r64, qa16_lap3ddlp_pack_edge_basis_r64, qa16_lap3ddlp_build_edge_gradients_r64
   public :: qa16_lap3dslp_edge_integrand_r64, qa16_lap3ddlpn_edge_integrand_r64, qa16_build_tc_chialpha_r64
+  public :: qa16_lap3ddlpnn_translate_edge_integrand_r64
+#ifdef QUATAPPROX16_APPLE_ARM64
+  public :: qa16_lap3ddlp_translate_edge_integrand_r64, qa16_lap3ddlp_edge_translate_r64
+  public :: qa16_lap3ddlpn_translate_edge_integrand_r64, qa16_lap3ddlpn_edge_translate_r64
+  public :: qa16_lap3ddlpnn_edge_translate_r64
+  public :: qa16_lap3dslpn_translate_edge_integrand_r64
+  public :: qa16_lap3dslp_translate_edge_integrand_r64, qa16_lap3dslp_edge_translate_r64
+#endif
 
   integer, parameter :: nterms=16, nmodes=(nterms+1)**2, ncoeff=153, nhigher=ncoeff-3, gradient_width=2*nhigher
   integer(int32), parameter :: edge_width=3*gradient_width
@@ -57,6 +70,78 @@ module quaternion_edge_integrands_mod
   end interface
 
 contains
+
+#ifdef QUATAPPROX16_APPLE_ARM64
+  ! Scalar forward DLP in the local patch frame. Translate degrees 1:4
+  ! explicitly and contract degrees 5:16 once per fit against the edge basis.
+  ! translation_work is scratch only. Optional f0 holds the combined field.
+  subroutine qa16_lap3ddlp_translate_edge_integrand_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, a, &
+       g1, g3, g_asvestas, translation_work, f0)
+    integer(int64), intent(in) :: m, nbd
+    real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width), a(4,136)
+    real(real64), intent(out) :: g1(nbd,m), g3(nbd,m), g_asvestas(m)
+    complex(real64), intent(out) :: translation_work(4,ncoeff,m)
+    real(real64), intent(out), optional :: f0(nbd,3,m)
+
+    if (m <= 0) return
+    if (qa16_arm_dlp_translate_edge(m,tx,nbd,sxbd,dsxbd,edge_basis,a,g1,g3,g_asvestas,translation_work,f0) /= 0) &
+      error stop 'quatapprox16: cannot allocate DLP edge workspace'
+  end subroutine
+
+  ! Two-pass DLPn in the local patch frame. Return the same fields as
+  ! qa16_lap3ddlpn_edge_integrand_r64. Optional ssq_sum contracts the root corrections
+  ! while the derivative maps are live. f0 remains available for the original callers.
+  subroutine qa16_lap3ddlpn_translate_edge_integrand_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, a, &
+       g1, g3, g5, g_asvestas, translation_work, f0, ssq_id, ssq_weights, ssq_linear, ssq_sum)
+    integer(int64), intent(in) :: m, nbd
+    real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width), a(4,136)
+    real(real64), intent(out) :: g1(nbd,3,m), g3(nbd,3,m), g5(nbd,3,m), g_asvestas(0:3,m)
+    real(real64), intent(out), optional :: f0(nbd,3,m), ssq_sum(3,m)
+    integer(int64), intent(in), optional :: ssq_id(3,m)
+    real(real64), intent(in), optional :: ssq_weights(nbd/3,3,0:3,*), ssq_linear(3,3,m)
+    complex(real64), intent(out) :: translation_work(4,ncoeff,m)
+
+    if (m <= 0) return
+    if ((present(ssq_sum).neqv.present(ssq_id)).or.(present(ssq_sum).neqv.present(ssq_weights)).or. &
+        (present(ssq_sum).neqv.present(ssq_linear))) error stop 'quatapprox16: incomplete DLPn SSQ correction'
+    if (qa16_arm_dlpn_translate_edge(m,tx,nbd,sxbd,dsxbd,edge_basis,a,g1,g3,g5,g_asvestas,translation_work,f0, &
+         ssq_id,ssq_weights,ssq_linear,ssq_sum) /= 0) &
+      error stop 'quatapprox16: cannot allocate DLPn edge workspace'
+  end subroutine
+
+  ! Forward SLPn in the local patch frame. Translate degrees 1:4 explicitly
+  ! and project degrees 5:16 once per fit onto the four independent fields.
+  ! Keep the same component order and optional f0 as edge_integrand_packed0123.
+  subroutine qa16_lap3dslpn_translate_edge_integrand_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, a, &
+       g1, g3, g_asvestas, translation_work, f0)
+    integer(int64), intent(in) :: m, nbd
+    real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width), a(4,136)
+    real(real64), intent(out) :: g1(nbd,0:3,m), g3(nbd,0:3,m), g_asvestas(0:3,m)
+    complex(real64), intent(out) :: translation_work(4,ncoeff,m)
+    real(real64), intent(out), optional :: f0(nbd,4,m)
+
+    if (m <= 0) return
+    if (qa16_arm_slpn_translate_edge(m,tx,nbd,sxbd,dsxbd,edge_basis,a,g1,g3,g_asvestas,translation_work,f0) /= 0) &
+      error stop 'quatapprox16: cannot allocate SLPn edge workspace'
+  end subroutine
+
+  ! The SLP fits d to the normal density and g to -F d. Translate both
+  ! together and return a single set of integrands. On K3 edges the
+  ! caller interpolates f0 = grad(g) - value(d) at the complex root.
+  subroutine qa16_lap3dslp_translate_edge_integrand_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, edge_values, d, g, &
+       g1, g3, g_asvestas, translation_work, f0)
+    integer(int64), intent(in) :: m, nbd
+    real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
+    real(real64), intent(in) :: edge_values(nbd,value_width), d(4,136), g(4,136)
+    real(real64), intent(out) :: g1(nbd,m), g3(nbd,m), g_asvestas(m)
+    complex(real64), intent(out) :: translation_work(4,ncoeff,m)
+    real(real64), intent(out), optional :: f0(nbd,3,m)
+
+    if (m <= 0) return
+    if (qa16_arm_slp_translate_edge(m,tx,nbd,sxbd,dsxbd,edge_basis,edge_values,d,g, &
+         g1,g3,g_asvestas,translation_work,f0) /= 0) error stop 'quatapprox16: cannot allocate SLP edge workspace'
+  end subroutine
+#endif
 
   subroutine qa16_lap3ddlp_build_edge_gradients_r64(nbd, sxbd, fbd)
     integer(int64), intent(in) :: nbd
@@ -427,7 +512,72 @@ contains
     end do
   end subroutine
 
-  ! After rrq-master's line3tcslmIalpha0123gradv3f and
+  ! DLP Hessian in the patch frame. la and mu contain the weighted geometry
+  ! derivatives of the linear and higher fields. Keep the angular coefficient
+  ! separate so the caller can apply the self convention once per target.
+  subroutine qa16_lap3ddlpnn_translate_edge_integrand_r64(m,tx,nbd,edge_basis,a,la,mu,line,gas)
+    use local_expansion_translation_mod, only: qa16_lap3ddlpnn_translate_r64
+#ifdef QUATAPPROX16_APPLE_ARM64
+    use qa16_arm_mod, only: qa16_arm_dlpnn_translate_edge
+#endif
+    integer(int64), intent(in) :: m,nbd
+    real(real64), intent(in) :: tx(3,m),edge_basis(nbd,edge_width),a(4,136)
+    real(real64), intent(in) :: la(3,0:9,m),mu(3,0:9,nbd,m)
+    real(real64), intent(out) :: line(6,m),gas(0:9,m)
+    integer, parameter :: ix(6)=[1,1,1,2,2,3],iy(6)=[1,2,3,2,3,3]
+    integer(int64), parameter :: batch=32
+    integer(int64) :: first,nt,j,t,k
+    integer :: l,s,i,u,v
+    complex(real64), allocatable :: at(:,:,:,:)
+    real(real64), allocatable :: field(:,:,:,:)
+    real(real64) :: linear(3,0:9),val
+    complex(real64) :: q(4)
+
+    if (m<=0) return
+#ifdef QUATAPPROX16_APPLE_ARM64
+    if (nbd>0.and.qa16_arm_sme_available()==0) then
+      if (qa16_arm_dlpnn_translate_edge(m,tx,nbd,edge_basis,a,la,mu,line,gas)/=0) &
+        error stop 'quatapprox16: cannot allocate DLPnn edge workspace'
+      return
+    end if
+#endif
+
+    ! Bound the ten translated slots to one batch. The edge basis and the
+    ! 255-column harmonic contraction are the same as for the scalar DLP.
+    do first=1,m,batch
+      nt=min(batch,m-first+1)
+      allocate(at(4,ncoeff,0:9,nt),field(nbd,0:9,nt,3))
+      call qa16_lap3ddlpnn_translate_r64(nt,tx(:,first:first+nt-1),a,at)
+      call contract_harmonic_field(10*nt,nbd,edge_basis,at,field,3_int32)
+      do j=1,nt
+        t=first+j-1
+        linear=0
+        gas(:,t)=0
+        do s=0,9
+          do i=1,2
+            q=conjg(at(:,i+1,s,j))
+            linear(:,s)=linear(:,s)+edge_field(q,linear_basis(:,i))
+            gas(s,t)=gas(s,t)+real(sum(q(2:4)*linear_basis(:,i)),real64)
+          end do
+        end do
+        do l=1,6
+          u=ix(l)
+          v=iy(l)
+          s=l+3
+          ! Both cross terms occur also on the diagonal.
+          val=dot_product(la(:,0,t),linear(:,s))+dot_product(la(:,s,t),linear(:,0)) &
+             +dot_product(la(:,u,t),linear(:,v))+dot_product(la(:,v,t),linear(:,u))
+          do k=1,nbd
+            val=val+dot_product(mu(:,0,k,t),field(k,s,j,:))+dot_product(mu(:,s,k,t),field(k,0,j,:)) &
+                   +dot_product(mu(:,u,k,t),field(k,v,j,:))+dot_product(mu(:,v,k,t),field(k,u,j,:))
+          end do
+          line(l,t)=val
+        end do
+      end do
+      deallocate(at,field)
+    end do
+  end subroutine qa16_lap3ddlpnn_translate_edge_integrand_r64
+
   ! line3tcslmOmega0123gradv3f: the target gradient of the DLP integrands, for
   ! coefficients at from qa16_lap3ddlpn_translate_r64. Component c of g1, g3 and
   ! g5 takes the 1/R, 1/R^3 and 1/R^5 line weights,
@@ -536,42 +686,26 @@ contains
     end do
   end subroutine
 
-  ! For targets tx with the 1/R and 1/R^3 line weights w1 and w3 at the edge
-  ! nodes and the solid angle omega, ialpha(:,:,j) are the moments of
-  ! edge_integrand_packed's integrands of target j's translated coefficients,
-  !   sum g1*w1 + sum g3*w3 + g_asvestas*omega
-  !     = sum over c and rows of Re(at(c,row,j))*Re(ialpha(c,row,j))+Im(at)*Im(ialpha),
-  ! RRQ's Ialpha. Component p of edge_integrand_packed0123 is the integrand of
-  ! e_p*at, whose moments through qa16_omegasdlp_r64 are those of ialpha times
-  ! e_p on the right. With edge_values, ichi are the moments of
-  ! qa16_lap3dslp_edge_integrand_r64's integrands, RRQ's Ichi.
-  ! f0_weights adds the SLP gradient's swap remainder to the three weights
-  ! on the higher-degree field, before taking the transpose.
-  subroutine build_tc_chialpha(m, tx, nbd, sxbd, dsxbd, edge_basis, w1, w3, omega, ialpha, edge_values, ichi, f0_weights)
+  ! Degree zero and one are explicit. Higher degrees use the three field
+  ! weights per edge node. A second set is needed only for a simultaneous SLP.
+  subroutine scalar_edge_weights(m, tx, nbd, sxbd, dsxbd, w1, w3, omega, weights, moments, f0_weights, phi_weights)
     integer(int64), intent(in) :: m, nbd
-    real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
-    real(real64), intent(in) :: w1(nbd,m), w3(nbd,m), omega(m)
-    complex(real64), intent(out) :: ialpha(4,ncoeff,m)
-    real(real64), intent(in), optional :: edge_values(nbd,value_width)
-    complex(real64), intent(out), optional :: ichi(4,ncoeff,m)
+    real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), w1(nbd,m), w3(nbd,m), omega(m)
+    real(real64), intent(out) :: weights(:,:,:)
+    complex(real64), intent(out) :: moments(:,:,:)
     real(real64), intent(in), optional :: f0_weights(nbd,3,m)
-    complex(real64), allocatable :: moments(:,:,:)
-    real(real64), allocatable :: weights(:,:,:), phi_weights(:,:,:), phi(:,:,:)
+    real(real64), intent(out), optional :: phi_weights(nbd,3,m)
     real(real64) :: r(3), tangent(3), b(3), a(3), rinv, rinv3, lambda(3), lambda_chi(3)
     real(real64) :: xx, yy, zz, xy, xz, yz
     complex(real64) :: f(3)
     integer(int64) :: i, j, sets
-    integer :: k, c
+    integer :: k
     logical :: slp
 
-    if (m <= 0) return
-    slp=present(edge_values) .and. present(ichi)
-    if (m > int(huge(1_int32),int64)/6 .or. nbd > huge(1_int32)) error stop 'quatapprox16: BLAS dimensions'
+    ! The fused SLP also has two sets per target, but reuses alpha for the
+    ! value term instead of storing a separate array of negative weights.
+    slp=size(weights,3,kind=int64)==2*m
     sets=merge(2,1,slp)
-    ! Weights on the field of the higher rows (contract_direct_field), per
-    ! target: set 1 is the DLP's b/R^3*w3, set 2 the SLP's a/R*w1.
-    allocate(weights(nbd,3,sets*m),moments(4,ncoeff,sets*m))
-    if (slp) allocate(phi_weights(nbd,3,m),phi(value_width,3,m))
     do j=1,m
       lambda=0.0_real64
       lambda_chi=0.0_real64
@@ -598,7 +732,8 @@ contains
           a(3)=r(1)*tangent(2)-r(2)*tangent(1)
           weights(i,:,2*j)=w1(i,j)*rinv*a
           lambda_chi=lambda_chi+w1(i,j)*rinv*a
-          phi_weights(i,:,j)=-w3(i,j)*rinv3*b
+          ! Transpose grad(g) - value(d), including the K3 correction in the first set.
+          if (present(phi_weights)) phi_weights(i,:,j)=-weights(i,:,2*j-1)
         end if
       end do
       ! The degree-one rows take the field q0*f+qv x f and, for the DLP,
@@ -620,7 +755,262 @@ contains
       moments(:,1,sets*(j-1)+1)=0.0_real64
       if (slp) moments(:,1,2*j)=[omega(j),-lambda]
     end do
-    call contract_direct_field_transposed(sets*m,nbd,edge_basis,weights,moments)
+  end subroutine
+
+#ifdef QUATAPPROX16_APPLE_ARM64
+  ! H^T times the three field weights. Differentiating degrees 2:16 uses
+  ! the 255 real harmonic modes of degrees 1:15.
+  subroutine edge_harmonic_product(m, nbd, edge_basis, weights, product)
+    integer(int64), intent(in) :: m, nbd
+    real(real64), intent(in) :: edge_basis(nbd,edge_width), weights(nbd,3,m)
+    real(real64), allocatable, intent(out) :: product(:,:,:)
+    integer(int32), parameter :: width=nterms*nterms-1
+    real(real64), allocatable :: harmonics(:,:)
+
+    allocate(product(width,3,m))
+    if (nbd == 0) then
+      product=0
+      return
+    end if
+    allocate(harmonics(nbd,width))
+    call qa16_arm_edge_harmonics(nbd,edge_basis,harmonics)
+    call dgemm('T','N',width,int(3*m,int32),int(nbd,int32),1.0_real64,harmonics,int(nbd,int32), &
+               weights,int(nbd,int32),0.0_real64,product,width)
+  end subroutine
+
+  ! Scalar DLP matrix rows before contraction with the fitted densities.
+  ! NEON consumes the derivative stencil inside backward LocLoc for all degrees.
+  subroutine qa16_lap3ddlp_edge_translate_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, w1, w3, omega, rows, f0_weights)
+    use local_expansion_translation_mod, only: qa16_omegasdlp_r64
+    integer(int64), intent(in) :: m, nbd
+    real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
+    real(real64), intent(in) :: w1(nbd,m), w3(nbd,m), omega(m)
+    real(real64), intent(out) :: rows(m,136,4)
+    real(real64), intent(in), optional :: f0_weights(nbd,3,m)
+    complex(real64), allocatable :: low(:,:,:)
+    real(real64), allocatable :: weights(:,:,:), product(:,:,:)
+
+    if (m <= 0) return
+    if (m > int(huge(1_int32),int64)/3 .or. nbd > huge(1_int32)) error stop 'quatapprox16: BLAS dimensions'
+    if (qa16_arm_sme_available() /= 0 .and. nbd > 0) then
+      ! Retain the existing SME products when enabled.
+      block
+        complex(real64), allocatable :: ialpha(:,:,:)
+        allocate(ialpha(4,ncoeff,m))
+        call build_tc_chialpha(m,tx,nbd,sxbd,dsxbd,edge_basis,w1,w3,omega,ialpha,f0_weights=f0_weights)
+        call qa16_omegasdlp_r64(m,tx,ialpha,rows)
+      end block
+      return
+    end if
+    allocate(weights(nbd,3,m),low(4,3,m))
+    call scalar_edge_weights(m,tx,nbd,sxbd,dsxbd,w1,w3,omega,weights,low,f0_weights)
+    call edge_harmonic_product(m,nbd,edge_basis,weights,product)
+    call qa16_arm_dlp_edge_translate(m,tx,product,low,rows)
+  end subroutine
+
+  ! DLPn has four moment sets per target. Keep the NEON scratch local to
+  ! one batch and return three consecutive blocks of m rows for contraction.
+  subroutine qa16_lap3ddlpn_edge_translate_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, w1, w3, w5, &
+                                              omega, gradomega, moments, f0_weights, ssq_id, ssq_weights, ssq_linear)
+    use qa16_arm_mod, only: qa16_arm_dlpn_backward
+    use local_expansion_translation_mod, only: qa16_omegasdlp_r64
+    integer(int64), intent(in) :: m, nbd
+    real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
+    real(real64), intent(in) :: w1(nbd,m), w3(nbd,m), w5(nbd,m), omega(m), gradomega(3,m)
+    real(real64), intent(out) :: moments(3*m,136,4)
+    real(real64), intent(in), optional :: f0_weights(nbd,3,3,m)
+    integer(int64), intent(in), optional :: ssq_id(3,m)
+    real(real64), intent(in), optional :: ssq_weights(nbd/3,3,0:3,*), ssq_linear(3,3,m)
+    integer(int64), parameter :: dlpn_edge_batch=32
+    integer(int64) :: first, last, nt, batch
+    integer :: c
+    logical :: use_sme
+
+    if (m <= 0) return
+    if ((present(ssq_id).neqv.present(ssq_weights)).or.(present(ssq_id).neqv.present(ssq_linear))) &
+      error stop 'quatapprox16: incomplete DLPn SSQ correction'
+    if (present(ssq_id).and.present(f0_weights)) error stop 'quatapprox16: conflicting DLPn corrections'
+    use_sme=qa16_arm_sme_available()/=0
+    batch=merge(m,dlpn_edge_batch,use_sme)
+    do first=1,m,batch
+      last=min(first+batch-1,m)
+      nt=last-first+1
+      block
+        complex(real64), allocatable :: ialpha(:,:,:,:)
+        real(real64), allocatable :: local_moments(:,:,:,:)
+
+        allocate(ialpha(4,ncoeff,0:3,nt),local_moments(nt,136,4,3))
+        if (present(ssq_id)) then
+          call qa16_build_tc_chialpha_r64(nt,tx(:,first:last),nbd,sxbd,dsxbd,edge_basis, &
+               w1(:,first:last),w3(:,first:last),w5(:,first:last),omega(first:last),gradomega(:,first:last),ialpha, &
+               ssq_id=ssq_id(:,first:last),ssq_weights=ssq_weights,ssq_linear=ssq_linear(:,:,first:last))
+        else if (present(f0_weights)) then
+          call qa16_build_tc_chialpha_r64(nt,tx(:,first:last),nbd,sxbd,dsxbd,edge_basis, &
+               w1(:,first:last),w3(:,first:last),w5(:,first:last),omega(first:last), &
+               gradomega(:,first:last),ialpha,f0_weights(:,:,:,first:last))
+        else
+          call qa16_build_tc_chialpha_r64(nt,tx(:,first:last),nbd,sxbd,dsxbd,edge_basis, &
+               w1(:,first:last),w3(:,first:last),w5(:,first:last),omega(first:last), &
+               gradomega(:,first:last),ialpha)
+        end if
+
+        if (use_sme) then
+          call qa16_omegasdlp_r64(nt,tx(:,first:last),ialpha,local_moments,gradient=.true.)
+        else
+          call qa16_arm_dlpn_backward(nt,tx(:,first:last),ialpha,local_moments)
+        end if
+        do c=1,3
+          moments((c-1)*m+first:(c-1)*m+last,:,:)=local_moments(:,:,:,c)
+        end do
+      end block
+    end do
+  end subroutine
+
+  ! Transpose the corrected DLPnn edge weights in the local patch frame.
+  ! Share I_0, I_x, I_y, I_z and the six I_uv sets across the Hessian rows.
+  subroutine qa16_lap3ddlpnn_edge_translate_r64(m,tx,nbd,edge_basis,la,mu,omega,gradomega,hessomega,moments)
+    use qa16_arm_mod, only: qa16_arm_dlpnn_backward
+    integer(int64), intent(in) :: m,nbd
+    real(real64), intent(in) :: tx(3,m),edge_basis(nbd,edge_width),la(3,0:9,m),mu(3,0:9,nbd,m)
+    real(real64), intent(in) :: omega(m),gradomega(3,m),hessomega(3,3,m)
+    real(real64), intent(out) :: moments(6*m,136,4)
+    integer(int64), parameter :: dlpnn_edge_batch=16
+    integer, parameter :: ix(6)=[1,1,1,2,2,3],iy(6)=[1,2,3,2,3,3]
+    integer(int64) :: first,last,nt,j,t
+    integer :: l,u,v,s,k,c
+    real(real64) :: angle(0:9),w(3)
+    complex(real64) :: f(3)
+
+    do first=1,m,dlpnn_edge_batch
+      last=min(first+dlpnn_edge_batch-1,m)
+      nt=last-first+1
+      block
+        complex(real64), allocatable :: ialpha(:,:,:,:)
+        real(real64), allocatable :: weights(:,:,:,:),local_moments(:,:,:,:)
+
+        allocate(ialpha(4,ncoeff,0:9,nt),weights(nbd,3,0:9,nt),local_moments(nt,136,4,6))
+        do j=1,nt
+          t=first+j-1
+          angle(0)=omega(t)
+          angle(1:3)=gradomega(:,t)
+          do l=1,6
+            u=ix(l)
+            v=iy(l)
+            angle(3+l)=(hessomega(u,v,t)+hessomega(v,u,t))/2
+          end do
+          do s=0,9
+            ! The two degree-one rows also carry the solid-angle coefficient.
+            w=la(:,s,t)
+            ialpha(:,1,s,j)=0
+            do k=1,2
+              f=linear_basis(:,k)
+              ialpha(1,k+1,s,j)=sum(w*f)
+              ialpha(2:4,k+1,s,j)=angle(s)*f+[f(2)*w(3)-f(3)*w(2), &
+                   f(3)*w(1)-f(1)*w(3),f(1)*w(2)-f(2)*w(1)]
+            end do
+            do c=1,3
+              weights(:,c,s,j)=mu(c,s,:,t)
+            end do
+          end do
+        end do
+        ! One 255-column harmonic product for all ten sets on NEON.
+        call contract_direct_field_transposed(10*nt,nbd,edge_basis,weights,ialpha,.true.)
+        call qa16_arm_dlpnn_backward(nt,tx(:,first:last),ialpha,local_moments)
+        do l=1,6
+          moments((l-1)*m+first:(l-1)*m+last,:,:)=local_moments(:,:,:,l)
+        end do
+      end block
+    end do
+  end subroutine qa16_lap3ddlpnn_edge_translate_r64
+
+  ! Both sets use degrees 1:15 for the gradient stencil. The chi value
+  ! contribution uses the negative of the K3-corrected alpha product through
+  ! degree 16, so one product supplies all three contributions.
+  subroutine qa16_lap3dslp_edge_translate_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, edge_values, &
+                                             w1, w3, omega, alpha, chi, f0_weights)
+    use local_expansion_translation_mod, only: qa16_omegasdlp_r64
+    integer(int64), intent(in) :: m, nbd
+    real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
+    real(real64), intent(in) :: edge_values(nbd,value_width), w1(nbd,m), w3(nbd,m), omega(m)
+    real(real64), intent(out) :: alpha(m,136,4), chi(m,136,4)
+    real(real64), intent(in), optional :: f0_weights(nbd,3,m)
+    integer(int32), parameter :: width=nmodes-1
+    complex(real64), allocatable :: low(:,:,:)
+    real(real64), allocatable :: weights(:,:,:), harmonics(:,:), product(:,:,:)
+    integer :: l, p, row, col
+
+    if (m <= 0) return
+    if (m > int(huge(1_int32),int64)/6 .or. nbd > huge(1_int32)) error stop 'quatapprox16: BLAS dimensions'
+    if (qa16_arm_sme_available() /= 0 .and. nbd > 0) then
+      ! Keep the existing separate moment construction and translations on SME.
+      block
+        complex(real64), allocatable :: ialpha(:,:,:), ichi(:,:,:)
+        allocate(ialpha(4,ncoeff,m),ichi(4,ncoeff,m))
+        call build_tc_chialpha(m,tx,nbd,sxbd,dsxbd,edge_basis,w1,w3,omega,ialpha,edge_values,ichi,f0_weights)
+        call qa16_omegasdlp_r64(m,tx,ichi,chi,slp=.true.)
+        call qa16_omegasdlp_r64(m,tx,ialpha,alpha)
+      end block
+      return
+    end if
+
+    allocate(weights(nbd,3,2*m),low(4,3,2*m),product(width,3,2*m))
+    call scalar_edge_weights(m,tx,nbd,sxbd,dsxbd,w1,w3,omega,weights,low,f0_weights)
+    if (nbd == 0) then
+      product=0
+    else
+      ! Pack order zero once, followed by real/imaginary pairs for -1 through -l.
+      allocate(harmonics(nbd,width))
+      do l=1,nterms
+        row=l*(l+1)/2+l
+        col=l*l
+        harmonics(:,col)=edge_values(:,row)
+        do p=1,l
+          harmonics(:,col+2*p-1)=edge_values(:,row-p)
+          harmonics(:,col+2*p)=edge_values(:,ncoeff-1+row-p)
+        end do
+      end do
+      call dgemm('T','N',width,int(6*m,int32),int(nbd,int32),1.0_real64,harmonics,int(nbd,int32), &
+                 weights,int(nbd,int32),0.0_real64,product,width)
+    end if
+    call qa16_arm_slp_edge_translate(m,tx,product,low,alpha,chi)
+  end subroutine
+#endif
+
+  ! For targets tx with the 1/R and 1/R^3 line weights w1 and w3 at the edge
+  ! nodes and the solid angle omega, ialpha(:,:,j) are the moments of
+  ! edge_integrand_packed's integrands of target j's translated coefficients,
+  !   sum g1*w1 + sum g3*w3 + g_asvestas*omega
+  !     = sum over c and rows of Re(at(c,row,j))*Re(ialpha(c,row,j))+Im(at)*Im(ialpha),
+  ! RRQ's Ialpha. Component p of edge_integrand_packed0123 is the integrand of
+  ! e_p*at, whose moments through qa16_omegasdlp_r64 are those of ialpha times
+  ! e_p on the right. With edge_values, ichi are the moments of
+  ! qa16_lap3dslp_edge_integrand_r64's integrands, RRQ's Ichi.
+  ! f0_weights adds the K3 remainder to the higher-degree gradient field.
+  ! For SLP the same weights enter the value field with the opposite sign.
+  subroutine build_tc_chialpha(m, tx, nbd, sxbd, dsxbd, edge_basis, w1, w3, omega, ialpha, edge_values, ichi, f0_weights)
+    integer(int64), intent(in) :: m, nbd
+    real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
+    real(real64), intent(in) :: w1(nbd,m), w3(nbd,m), omega(m)
+    complex(real64), intent(out) :: ialpha(4,ncoeff,m)
+    real(real64), intent(in), optional :: edge_values(nbd,value_width)
+    complex(real64), intent(out), optional :: ichi(4,ncoeff,m)
+    real(real64), intent(in), optional :: f0_weights(nbd,3,m)
+    complex(real64), allocatable :: moments(:,:,:)
+    real(real64), allocatable :: weights(:,:,:), phi_weights(:,:,:), phi(:,:,:)
+    integer(int64) :: j, sets
+    integer :: c
+    logical :: slp
+
+    if (m <= 0) return
+    slp=present(edge_values) .and. present(ichi)
+    if (m > int(huge(1_int32),int64)/6 .or. nbd > huge(1_int32)) error stop 'quatapprox16: BLAS dimensions'
+    sets=merge(2,1,slp)
+    ! Weights on the field of the higher rows (contract_direct_field), per
+    ! target: set 1 is the DLP's b/R^3*w3, set 2 the SLP's a/R*w1.
+    allocate(weights(nbd,3,sets*m),moments(4,ncoeff,sets*m))
+    if (slp) allocate(phi_weights(nbd,3,m),phi(value_width,3,m))
+    call scalar_edge_weights(m,tx,nbd,sxbd,dsxbd,w1,w3,omega,weights,moments,f0_weights,phi_weights)
+    call contract_direct_field_transposed(sets*m,nbd,edge_basis,weights,moments,.false.)
     if (slp) then
       ! The SLP's -b.Re(qv F)/R^3 on the edge values of rows 2:ncoeff.
 #ifdef QUATAPPROX16_APPLE_ARM64
@@ -673,20 +1063,24 @@ contains
   ! ialpha(:,:,0,j) for s=c, which are the DLP's (build_tc_chialpha), and
   ! ialpha(:,:,c,j) for s=0. f0_weights carries the caller's terms in f0.
   subroutine build_tc_chialpha_grad(m, tx, nbd, sxbd, dsxbd, edge_basis, w1, w3, w5, omega, gradomega, ialpha, &
-       f0_weights)
+       f0_weights, ssq_id, ssq_weights, ssq_linear)
     integer(int64), intent(in) :: m, nbd
     real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
     real(real64), intent(in) :: w1(nbd,m), w3(nbd,m), w5(nbd,m), omega(m), gradomega(3,m)
     complex(real64), intent(out) :: ialpha(4,ncoeff,0:3,m)
     real(real64), intent(in), optional :: f0_weights(nbd,3,3,m)
+    integer(int64), intent(in), optional :: ssq_id(3,m)
+    real(real64), intent(in), optional :: ssq_weights(nbd/3,3,0:3,*), ssq_linear(3,3,m)
     real(real64), allocatable :: weights(:,:,:,:)
     real(real64) :: r(3), tangent(3), b(3), rinv, rinv3, rinv5, rt, lambda(3,0:3), scale_omega(0:3)
     real(real64) :: xx, yy, zz, xy, xz, yz
     complex(real64) :: f(3)
-    integer(int64) :: i, j
-    integer :: k, c
+    integer(int64) :: i, j, slot, first, last
+    integer :: k, c, e
 
     if (m <= 0) return
+    if ((present(ssq_id).neqv.present(ssq_weights)).or.(present(ssq_id).neqv.present(ssq_linear))) &
+      error stop 'quatapprox16: incomplete DLPn SSQ correction'
     if (m > int(huge(1_int32),int64)/12 .or. nbd > huge(1_int32)) error stop 'quatapprox16: BLAS dimensions'
     ! Set 0 weighs the field of at(:,:,c,j) for component c (the DLP's b/R^3*w3),
     ! set c that of at(:,:,0,j).
@@ -719,6 +1113,18 @@ contains
           lambda(:,c)=lambda(:,c)+w3(i,j)*rinv3*r(c)*tangent
         end do
       end do
+      ! On SSQ edges w3 and w5 contain the weak weights. Transpose the two
+      ! affine corrections onto the same four sets before the harmonic product.
+      if (present(ssq_id)) then
+        lambda(:,1:3)=lambda(:,1:3)+ssq_linear(:,:,j)
+        do e=1,3
+          slot=ssq_id(e,j)
+          if (slot==0) cycle
+          first=(e-1)*(nbd/3)+1
+          last=e*(nbd/3)
+          weights(first:last,:,:,j)=weights(first:last,:,:,j)+ssq_weights(:,:,:,slot)
+        end do
+      end if
       scale_omega(0)=omega(j)
       scale_omega(1:3)=gradomega(:,j)
       do c=0,3
@@ -731,16 +1137,17 @@ contains
         ialpha(:,1,c,j)=0.0_real64
       end do
     end do
-    call contract_direct_field_transposed(4*m,nbd,edge_basis,weights,ialpha)
+    call contract_direct_field_transposed(4*m,nbd,edge_basis,weights,ialpha,.true.)
   end subroutine
 
   ! The transpose of contract_direct_field with its edge basis: for the weights
   ! of each column on the three field components at the edge nodes, the
   ! moments of rows 4:ncoeff of the coefficients.
-  subroutine contract_direct_field_transposed(ncol, nbd, edge_basis, weights, moments)
+  subroutine contract_direct_field_transposed(ncol, nbd, edge_basis, weights, moments, use_harmonics)
     integer(int64), intent(in) :: ncol, nbd
     real(real64), intent(in) :: edge_basis(nbd,edge_width), weights(nbd,3,ncol)
     complex(real64), intent(inout) :: moments(4,ncoeff,ncol)
+    logical, intent(in) :: use_harmonics
     real(real64), allocatable :: p(:,:,:)
     real(real64) :: split(gradient_width,4)
     integer(int64) :: j
@@ -772,6 +1179,11 @@ contains
         call qa16_arm_gemm(int(8*nhigher,int64),ncol,3*nbd,basis,int(8*nhigher,int64),weights_t,ncol,moments(1,4,1), &
                            int(8*ncoeff,int64),0)
       end block
+      return
+    end if
+    if (use_harmonics .and. nbd > 0) then
+      call edge_harmonic_product(ncol,nbd,edge_basis,weights,p)
+      call qa16_arm_dlp_edge_moments(ncol,p,moments)
       return
     end if
 #endif
@@ -961,6 +1373,15 @@ module qa16_lap3d_mod
   use, intrinsic :: iso_fortran_env, only: real64, int64
   use quaternion_lu_mod, only: quaternion_factor
   use quaternion_density_fit_mod, only: qa16_lap3ddlp_fit_r64, qa16_lap3ddlp_build_matrix_r64
+  use local_expansion_translation_mod, only: qa16_lap3ddlpnn_translate_r64
+  use quaternion_edge_integrands_mod, only: qa16_lap3ddlpnn_translate_edge_integrand_r64
+#ifdef QUATAPPROX16_APPLE_ARM64
+  use quaternion_edge_integrands_mod, only: qa16_lap3ddlp_translate_edge_integrand_r64, qa16_lap3ddlp_edge_translate_r64
+  use quaternion_edge_integrands_mod, only: qa16_lap3ddlpn_translate_edge_integrand_r64, qa16_lap3ddlpn_edge_translate_r64
+  use quaternion_edge_integrands_mod, only: qa16_lap3ddlpnn_edge_translate_r64
+  use quaternion_edge_integrands_mod, only: qa16_lap3dslpn_translate_edge_integrand_r64
+  use quaternion_edge_integrands_mod, only: qa16_lap3dslp_translate_edge_integrand_r64, qa16_lap3dslp_edge_translate_r64
+#endif
   use local_expansion_translation_mod, only: qa16_lap3ddlp_translate_r64, qa16_lap3dslp_translate_r64, &
                                              qa16_lap3ddlpn_translate_r64, qa16_solid_harmonics_r64, qa16_omegasdlp_r64
   use quaternion_edge_integrands_mod, only: qa16_lap3ddlp_edge_integrand_r64, qa16_lap3ddlp_pack_edge_basis_r64, &
@@ -972,8 +1393,16 @@ module qa16_lap3d_mod
   public :: qa16_lap3ddlp_edge_integrand_r64, qa16_lap3ddlp_pack_edge_basis_r64, qa16_lap3ddlp_build_edge_gradients_r64
   public :: qa16_lap3dslp_translate_r64, qa16_lap3dslp_edge_integrand_r64
   public :: qa16_lap3ddlpn_translate_r64, qa16_lap3ddlpn_edge_integrand_r64
+  public :: qa16_lap3ddlpnn_translate_r64, qa16_lap3ddlpnn_translate_edge_integrand_r64
   public :: qa16_build_tc_chialpha_r64, qa16_omegasdlp_r64
   public :: qa16_build_closepanel_precomp_r64
+#ifdef QUATAPPROX16_APPLE_ARM64
+  public :: qa16_lap3ddlp_translate_edge_integrand_r64, qa16_lap3ddlp_edge_translate_r64
+  public :: qa16_lap3ddlpn_translate_edge_integrand_r64, qa16_lap3ddlpn_edge_translate_r64
+  public :: qa16_lap3ddlpnn_edge_translate_r64
+  public :: qa16_lap3dslpn_translate_edge_integrand_r64
+  public :: qa16_lap3dslp_translate_edge_integrand_r64, qa16_lap3dslp_edge_translate_r64
+#endif
 
   integer, parameter :: nterms=16, nsource=136, nfit=4*nsource, ncoeff=153
 

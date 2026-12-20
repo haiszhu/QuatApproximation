@@ -1,4 +1,4 @@
-/* Right-preconditioned GMRES for the VR16 DLP. Matrices in Fortran
+/* Right-preconditioned GMRES for VR16 DLP and SLPn. Matrices in Fortran
  * column-major order appear as [column][row]. Only scratch is thread-local. */
 #include <math.h>
 #include <string.h>
@@ -152,7 +152,7 @@ static inline void compensated(v2 *h,v2 *lo,v2 M,double x){
 #endif
 
 /* Recompute f-MD*x with product and summation error compensation. */
-static void audit(const double md[m][m],const double *f,const vec x,vec r){
+static void audit(const double md[m][m],const double *f,int components,const vec x,vec r){
 #ifdef QUATAPPROX16_APPLE_ARM64
     /* The VR16 harmonic-gradient matrix represents a pure quaternion.
      * Each row lists signed, one-based indices of the three blocks in
@@ -164,7 +164,8 @@ static void audit(const double md[m][m],const double *f,const vec x,vec r){
     };
     for(int t=0;t<nt;t++) for(int row=0;row<4;row++){
         v2 h[lanes]={0},lo[lanes]={0};
-        if(!row)for(int k=0;k<lanes;k++)h[k]=vld1q_f64(f+tile*t+2*k);
+        if(row<components)
+            for(int k=0;k<lanes;k++)h[k]=vld1q_f64(f+row*n+tile*t+2*k);
         for(int col=0;col<4;col++){
             int idx=element[row][col];
             if(!idx)continue;
@@ -180,7 +181,7 @@ static void audit(const double md[m][m],const double *f,const vec x,vec r){
     }
 #else
     for(int i=0;i<m;i++){
-        double hi=i<n?f[i]:0.,lo=0.;
+        double hi=i<components*n?f[i]:0.,lo=0.;
         for(int j=0;j<m;j++){
             double b=x[j/n][j%n],a=-md[j][i],v=a*b;
             double w=hi+v,t=w-hi;
@@ -238,7 +239,9 @@ static void scale_from(vec y,const vec x,double t){
     for(int h=0;h<4;h++)for(int j=0;j<n;j++)y[h][j]=x[h][j]*t;
 }
 
-void qa16_quaternion_gmres_quadratic(const double md[m][m],const double *f,double out[n][4],
+/* DLP supplies just the scalar block. SLPn supplies all four blocks in
+ * Fortran density(n,4) order. Both use the same quaternion Krylov space. */
+static inline void solve_quadratic(const double md[m][m],const double *f,int components,double out[n][4],
         const double ref[n][n],const double dxi[n][n],const double deta[n][n],
         const double ai[2][2],const double delta[n][3],const double *omega,const int *ncorr,
         const double *tol,const int *maxiter,int *niter,double *relres,int *info){
@@ -251,29 +254,38 @@ void qa16_quaternion_gmres_quadratic(const double md[m][m],const double *f,doubl
     if(*maxiter<0 || *ncorr<0 || *ncorr>2 || !isfinite(*omega) ||
        !(*tol>0.) || !isfinite(*tol) || ai[0][1]!=0. ||
        !(ai[0][0]>0.) || !(ai[1][1]>0.))return;
-    const double fn=sqrt(dot(f,f,n)),limit=*tol*fn;
+    const int count=components*n;
+    const double fn=sqrt(dot(f,f,count)),limit=*tol*fn;
     if(!isfinite(fn))return;
     if(fn==0.){
-        for(int i=0;i<n;i++)if(f[i]!=0.)return;
+        for(int i=0;i<count;i++)if(f[i]!=0.)return;
         *info=0; *relres=0.; return;
     }
     transform(ai[0][0],ai[1][0],ai[1][1],R);
 #ifdef QUATAPPROX16_APPLE_ARM64
     pack(md);
 #endif
-    /* Reproduce constants in the initial guess. */
-    for(int i=0;i<n;i++)r[0][i]=f[i]-f[0];
+    /* Remove the constant at the first node, then restore its exact
+     * coefficient sqrt(2) * k * f(0) after preconditioning. */
+    for(int h=0;h<components;h++)
+        for(int i=0;i<n;i++)r[h][i]=f[h*n+i]-f[h*n];
     apply(r,a,R,ref,dxi,deta,ai,delta,*omega,*ncorr);
+    if(components==4){
+        a[0][0]-=sqrt(2.)*f[3*n];
+        a[1][0]-=sqrt(2.)*f[2*n];
+        a[2][0]+=sqrt(2.)*f[n];
+    }
     a[3][0]+=sqrt(2.)*f[0];
     product(md,a,r);
-    for(int h=0;h<4;h++)for(int i=0;i<n;i++)r[h][i]=(h==0?f[i]:0.)-r[h][i];
+    for(int h=0;h<4;h++)
+        for(int i=0;i<n;i++)r[h][i]=(h<components?f[h*n+i]:0.)-r[h][i];
 
     int steps=0;
     for(;;){
         double beta=norm2(r);
         /* Audit at each tentative stop. Reuse the true residual to restart. */
         if(steps || beta<=limit || !isfinite(beta) || steps>=*maxiter){
-            audit(md,f,a,r);
+            audit(md,f,components,a,r);
             beta=norm2(r);
             *relres=beta/fn;
             if(!isfinite(*relres)){*info=2;break;}
@@ -304,7 +316,7 @@ void qa16_quaternion_gmres_quadratic(const double md[m][m],const double *f,doubl
             }
             double d=hypot(H[j][j],h);
             if(!(d>0) || !isfinite(d)){
-                audit(md,f,a,r);
+                audit(md,f,components,a,r);
                 *relres=norm2(r)/fn;
                 *info=(*relres<=*tol)?0:2;
                 goto done;
@@ -326,3 +338,19 @@ done:
     *niter=steps;
     for(int j=0;j<n;j++)for(int h=0;h<4;h++)out[j][h]=a[h][j];
 }
+
+void qa16_quaternion_gmres_quadratic(const double md[m][m],const double *f,double out[n][4],
+        const double ref[n][n],const double dxi[n][n],const double deta[n][n],
+        const double ai[2][2],const double delta[n][3],const double *omega,const int *ncorr,
+        const double *tol,const int *maxiter,int *niter,double *relres,int *info){
+    solve_quadratic(md,f,1,out,ref,dxi,deta,ai,delta,omega,ncorr,tol,maxiter,niter,relres,info);
+}
+
+#ifdef QUATAPPROX16_APPLE_ARM64
+void qa16_quaternion_gmres_quadratic_slpn(const double md[m][m],const double *f,double out[n][4],
+        const double ref[n][n],const double dxi[n][n],const double deta[n][n],
+        const double ai[2][2],const double delta[n][3],const double *omega,const int *ncorr,
+        const double *tol,const int *maxiter,int *niter,double *relres,int *info){
+    solve_quadratic(md,f,4,out,ref,dxi,deta,ai,delta,omega,ncorr,tol,maxiter,niter,relres,info);
+}
+#endif

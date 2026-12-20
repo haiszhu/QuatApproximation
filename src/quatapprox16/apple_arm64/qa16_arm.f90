@@ -8,11 +8,99 @@ module qa16_arm_mod
   public :: qa16_arm_quaternion_factor, qa16_arm_quaternion_solve_adjoint, qa16_arm_quaternion_solve, &
        qa16_arm_compensated_residual
   public :: qa16_arm_build_matrix, qa16_arm_edge_gradients, qa16_arm_gemm
+  public :: qa16_arm_edge_harmonics, qa16_arm_dlp_edge_moments
+  public :: qa16_arm_dlp_translate_edge, qa16_arm_dlp_edge_translate
+  public :: qa16_arm_dlpn_translate_edge, qa16_arm_dlpn_backward
+  public :: qa16_arm_dlpnn_translate_edge, qa16_arm_dlpnn_backward
+  public :: qa16_arm_slpn_translate_edge
+  public :: qa16_arm_slp_translate_edge, qa16_arm_slp_edge_translate
+  public :: qa16_arm_quaternion_leaf, qa16_arm_pack_pair
 
   interface
     integer(c_int) function qa16_arm_sme_available() bind(C,name='qa16_arm_sme_available')
       import :: c_int
     end function
+
+    integer(c_int) function qa16_arm_dlp_translate_edge(m,tx,nbd,sxbd,dsxbd,edge_basis,a,g1,g3,gas,work,f0) &
+         bind(C,name='qa16_arm_dlp_translate_edge')
+      import :: c_int, c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m, nbd
+      real(c_double), intent(in) :: tx(*), sxbd(*), dsxbd(*), edge_basis(*), a(*)
+      real(c_double), intent(out) :: g1(*), g3(*), gas(*)
+      complex(c_double_complex), intent(out) :: work(*)
+      real(c_double), intent(out), optional :: f0(*)
+    end function
+
+    integer(c_int) function qa16_arm_dlpn_translate_edge(m,tx,nbd,sxbd,dsxbd,edge_basis,a,g1,g3,g5,gas,work,f0, &
+         ssq_id,ssq_weights,ssq_linear,ssq_sum) &
+         bind(C,name='qa16_arm_dlpn_translate_edge_ssq')
+      import :: c_int, c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m, nbd
+      real(c_double), intent(in) :: tx(*), sxbd(*), dsxbd(*), edge_basis(*), a(*)
+      real(c_double), intent(out) :: g1(*), g3(*), g5(*), gas(*)
+      real(c_double), intent(out), optional :: f0(*), ssq_sum(*)
+      integer(c_int64_t), intent(in), optional :: ssq_id(*)
+      real(c_double), intent(in), optional :: ssq_weights(*), ssq_linear(*)
+      complex(c_double_complex), intent(out) :: work(*)
+    end function
+
+    integer(c_int) function qa16_arm_dlpnn_translate_edge(m,tx,nbd,edge_basis,a,la,mu,line,gas) &
+         bind(C,name='qa16_arm_dlpnn_translate_edge')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value :: m, nbd
+      real(c_double), intent(in) :: tx(*), edge_basis(*), a(*), la(*), mu(*)
+      real(c_double), intent(out) :: line(*), gas(*)
+    end function
+
+    integer(c_int) function qa16_arm_slpn_translate_edge(m,tx,nbd,sxbd,dsxbd,edge_basis,a,g1,g3,gas,work,f0) &
+         bind(C,name='qa16_arm_slpn_translate_edge')
+      import :: c_int, c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m, nbd
+      real(c_double), intent(in) :: tx(*), sxbd(*), dsxbd(*), edge_basis(*), a(*)
+      real(c_double), intent(out) :: g1(*), g3(*), gas(*)
+      complex(c_double_complex), intent(out) :: work(*)
+      real(c_double), intent(out), optional :: f0(*)
+    end function
+
+    integer(c_int) function qa16_arm_slp_translate_edge(m,tx,nbd,sxbd,dsxbd,edge_basis,edge_values,d,g,g1,g3,gas,work,f0) &
+         bind(C,name='qa16_arm_slp_translate_edge')
+      import :: c_int, c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m, nbd
+      real(c_double), intent(in) :: tx(*), sxbd(*), dsxbd(*), edge_basis(*), edge_values(*), d(*), g(*)
+      real(c_double), intent(out) :: g1(*), g3(*), gas(*)
+      complex(c_double_complex), intent(out) :: work(*)
+      real(c_double), intent(out), optional :: f0(*)
+    end function
+
+    subroutine qa16_arm_edge_harmonics(nbd,edge_basis,harmonics) bind(C,name='qa16_arm_edge_harmonics')
+      import :: c_int64_t, c_double
+      integer(c_int64_t), value :: nbd
+      real(c_double), intent(in) :: edge_basis(*)
+      real(c_double), intent(out) :: harmonics(*)
+    end subroutine
+
+    subroutine qa16_arm_dlp_edge_moments(m,product,moments) bind(C,name='qa16_arm_dlp_edge_moments')
+      import :: c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: product(*)
+      complex(c_double_complex), intent(inout) :: moments(*)
+    end subroutine
+
+    subroutine qa16_arm_dlp_edge_translate(m,tx,product,low,omega) bind(C,name='qa16_arm_dlp_edge_translate')
+      import :: c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(*), product(*)
+      complex(c_double_complex), intent(in) :: low(*)
+      real(c_double), intent(out) :: omega(*)
+    end subroutine
+
+    subroutine qa16_arm_slp_edge_translate(m,tx,product,low,alpha,chi) bind(C,name='qa16_arm_slp_edge_translate')
+      import :: c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(*), product(*)
+      complex(c_double_complex), intent(in) :: low(*)
+      real(c_double), intent(out) :: alpha(*), chi(*)
+    end subroutine
 
     ! g1 and g3 of the harmonic-reduced edge integrand: components=1 for the
     ! DLP's, or the SLP's when edge_values and constant are present;
@@ -57,6 +145,22 @@ module qa16_arm_mod
       real(c_double), intent(out) :: omega(*)
     end subroutine
 
+    subroutine qa16_arm_dlpn_backward(m,tx,moments,rows) bind(C,name='qa16_arm_dlpn_backward')
+      import :: c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(*)
+      complex(c_double_complex), intent(in) :: moments(*)
+      real(c_double), intent(out) :: rows(*)
+    end subroutine
+
+    subroutine qa16_arm_dlpnn_backward(m,tx,moments,rows) bind(C,name='qa16_arm_dlpnn_backward')
+      import :: c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(*)
+      complex(c_double_complex), intent(in) :: moments(*)
+      real(c_double), intent(out) :: rows(*)
+    end subroutine
+
     ! quaternion_factor on NEON with the trailing update on SME or dgemm; -1
     ! leaves lu unchanged for a nonfinite entry.
     integer(c_int) function qa16_arm_quaternion_factor(n,lu,pivots,block_size) &
@@ -74,6 +178,22 @@ module qa16_arm_mod
       real(c_double), intent(in) :: lu(*)
       integer(c_int32_t), intent(in) :: pivots(*)
       real(c_double), intent(inout) :: rhs(*)
+    end subroutine
+
+    ! Rows [first,last) in zero-based indexing. Only upper leaves need inverse pivots.
+    subroutine qa16_arm_quaternion_leaf(first,last,lu,rhs,inverse) bind(C,name='qa16_arm_quaternion_leaf')
+      import :: c_int32_t, c_double
+      integer(c_int32_t), value :: first, last
+      real(c_double), intent(in) :: lu(*)
+      real(c_double), intent(inout) :: rhs(*)
+      real(c_double), intent(in), optional :: inverse(*)
+    end subroutine
+
+    subroutine qa16_arm_pack_pair(rows,cols,ld,ldp,a,b,plus,minus) bind(C,name='qa16_arm_pack_pair')
+      import :: c_int32_t, c_double
+      integer(c_int32_t), value :: rows, cols, ld, ldp
+      real(c_double), intent(in) :: a(*), b(*)
+      real(c_double), intent(out) :: plus(*), minus(*)
     end subroutine
 
     ! quaternion_solve for nrhs right-hand sides on SME.

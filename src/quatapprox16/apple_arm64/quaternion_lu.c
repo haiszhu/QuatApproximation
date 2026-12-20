@@ -580,6 +580,82 @@ void qa16_arm_compensated_residual(int64_t n, int64_t nblock, const double *md, 
     }
 }
 
+/* ---- VR16 triangular blocks on NEON. ----
+ * Keep eight right-hand sides of one row in registers across the entire
+ * dot product. The inverse pivots for the upper block are scaled in Fortran. */
+void qa16_arm_quaternion_leaf(int32_t first, int32_t last, const double *restrict lu, double *restrict rhs,
+                               const double *restrict inverse)
+{
+    enum { n = 136, plane = n * n };
+    const int lower = inverse == NULL;
+    const int step = lower ? 1 : -1;
+    const int stop = lower ? last : first - 1;
+    for (int i = lower ? first + 1 : last - 1; i != stop; i += step) {
+        const int from = lower ? first : i + 1, to = lower ? i : last;
+        double *row = rhs + i * n;
+        for (int t = 0; t < n; t += 8) {
+            float64x2_t value[4][4];
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 4; ++k)
+                for (int c = 0; c < 4; ++c)
+                    value[k][c] = vld1q_f64(row + c * plane + t + 2 * k);
+
+            #pragma clang loop unroll(disable)
+            for (int j = from; j < to; ++j) {
+                const double a[4] = {LU(0, i, j), LU(1, i, j), LU(2, i, j), LU(3, i, j)};
+                const double *solved = rhs + j * n + t;
+                #pragma clang loop unroll(full)
+                for (int k = 0; k < 4; ++k) {
+                    float64x2_t b[4];
+                    for (int c = 0; c < 4; ++c) b[c] = vld1q_f64(solved + c * plane + 2 * k);
+                    QSUB_SV(value[k], a, b);
+                }
+            }
+
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 4; ++k) {
+                if (!lower) {
+                    /* Left division via 0 - (-inverse) * value. */
+                    const double *q = inverse + 4 * (i - first);
+                    const double a[4] = {-q[0], -q[1], -q[2], -q[3]};
+                    float64x2_t result[4] = {0};
+                    QSUB_SV(result, a, value[k]);
+                    for (int c = 0; c < 4; ++c) value[k][c] = result[c];
+                }
+                for (int c = 0; c < 4; ++c)
+                    vst1q_f64(row + c * plane + t + 2 * k, value[k][c]);
+            }
+        }
+    }
+}
+
+/* The RHS blocks are contiguous. LU blocks retain their column stride. */
+void qa16_arm_pack_pair(int32_t rows, int32_t cols, int32_t ld, int32_t ldp, const double *restrict a,
+                        const double *restrict b, double *restrict plus, double *restrict minus)
+{
+    int64_t count = rows;
+    if (rows == ld && rows == ldp) {
+        count *= cols;
+        cols = 1;
+    }
+    for (int64_t j = 0; j < cols; ++j) {
+        int64_t i = 0;
+        #pragma clang loop unroll_count(4)
+        for (; i + 4 <= count; i += 4) {
+            for (int k = 0; k < 4; k += 2) {
+                const float64x2_t x = vld1q_f64(a + j * ld + i + k);
+                const float64x2_t y = vld1q_f64(b + j * ld + i + k);
+                vst1q_f64(plus + j * ldp + i + k, vaddq_f64(x, y));
+                vst1q_f64(minus + j * ldp + i + k, vsubq_f64(x, y));
+            }
+        }
+        for (; i < count; ++i) {
+            plus[j * ldp + i] = a[j * ld + i] + b[j * ld + i];
+            minus[j * ldp + i] = a[j * ld + i] - b[j * ld + i];
+        }
+    }
+}
+
 /* ---- Batched solves on SME. ----
  * quaternion_solve in quaternion_lu.f90 for nrhs right-hand sides
  * rhs(nrhs,n,4): the interchanges, x_i -= L(i,j)*x_j for j < i, then
