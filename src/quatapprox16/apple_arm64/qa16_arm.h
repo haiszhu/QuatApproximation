@@ -70,6 +70,14 @@ int qa16_arm_dlpn_translate_edge_ssq(int64_t m, const double *tx, int64_t nbd, c
 int qa16_arm_dlpnn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *edge_basis,
                                   const double *a, const double *la, const double *mu, double *line, double *gas);
 
+/* Stokes DLP traction. fit(5,136,4) contains F, eta.F and the tangential quaternion.
+ * For local normal a, line(3,m) = H_line a and sym_jac_a(3,m) = (J+J^T)a.
+ * trace and sym_jac_a include angular terms. gas retains DLPnn ordering. */
+int qa16_arm_sto_dlpn_translate_edge(int64_t m, const double *tx, const double *normal, int64_t nbd,
+                                    const double *edge_basis, const double *fit, const double *la,
+                                    const double *mu, const double *omega, const double *gradomega,
+                                    double *line, double *gas, double *trace, double *sym_jac_a);
+
 /* NEON SLPn uses the same work layout. g1 and g3 have shape (nbd,4,m),
  * gas has shape (4,m), and optional f0 stores the four fields per node. */
 int qa16_arm_slpn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
@@ -96,6 +104,11 @@ typedef struct {
     int real_rows, real_terms, imag_rows, imag_terms;
     int64_t real_offset, imag_offset;
 } qa16_arm_degree_block;
+
+void qa16_arm_sto_dlpn_frozen(int count, const double *tx, const double *fit, double *at);
+/* The returned allocation owns the weights and both packed translation buffers. */
+double *qa16_arm_sto_dlpn_gradient(int64_t m, const double *tx, const double *fit, int rhs,
+                                  int64_t pitch, qa16_arm_degree_block *block, double **low, double **z);
 
 int qa16_arm_dlp_split_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
                             const double *dsxbd, const double *edge_basis, const double *low, const double *z,
@@ -146,6 +159,11 @@ void qa16_arm_omegasdlp(int64_t m, const double *tx, const double *moments, doub
 void qa16_arm_dlpn_backward(int64_t m, const double *tx, const double *moments, double *rows);
 /* Ten complex moment sets (4,153,0:9,m) to six real rows (m,136,4,6). */
 void qa16_arm_dlpnn_backward(int64_t m, const double *tx, const double *moments, double *rows);
+void qa16_arm_dlpnn_backward_grad(int64_t m, const double *tx, const double *moments,
+                                  double *rows, double *gradient);
+/* Seven complex moment sets (4,153,0:6,m) to H a and grad, each (m,136,4,3). */
+void qa16_arm_sto_dlpn_backward(int64_t m, const double *tx, const double *normal,
+                               const double *moments, double *rows, double *gradient);
 /* quaternion_solve_adjoint in quaternion_lu.f90 for rhs(n,4). */
 void qa16_arm_quaternion_solve_adjoint(int32_t n, const double *lu, const int32_t *pivots, double *rhs);
 /* NEON solve on [first,last) of lu(136,136,4) and rhs(136,136,4).
@@ -162,6 +180,14 @@ void qa16_arm_compensated_residual(int64_t n, int64_t nblock, const double *md, 
 
 /* qa16_lap3ddlp_build_matrix_r64 for sx(3,136) into md(544,544). */
 void qa16_arm_build_matrix(const double *sx, double *md);
+
+/* Three scalar fits a(4,136,3) in the patch frame. The first 136 points of
+ * x(3,m) give grad(136,3,3), the remaining points give values(m-136,3). */
+void qa16_arm_fit_trace3(int64_t m, const double *x, const double *a, double *grad, double *values);
+
+/* Stokes SLPn matrix, 136 scalar fits followed by 136 triples in modal order.
+ * x(3,136+nedge), a(4,136,544), grad(136,3,544), values(nedge,544). */
+int qa16_arm_sto_slpn_traces(int nedge, const double *x, const double *a, double *grad, double *values);
 
 /* qa16_lap3ddlp_build_edge_gradients_r64 for sxbd(3,nbd) into fbd(3,153,nbd) complex. */
 void qa16_arm_edge_gradients(int64_t nbd, const double *sxbd, double *fbd);

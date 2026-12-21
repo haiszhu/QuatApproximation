@@ -22,6 +22,7 @@ module quaternion_edge_integrands_mod
   public :: qa16_lap3ddlp_translate_edge_integrand_r64, qa16_lap3ddlp_edge_translate_r64
   public :: qa16_lap3ddlpn_translate_edge_integrand_r64, qa16_lap3ddlpn_edge_translate_r64
   public :: qa16_lap3ddlpnn_edge_translate_r64
+  public :: qa16_sto3ddlpn_translate_edge_integrand_r64, qa16_sto3ddlpn_edge_translate_r64
   public :: qa16_lap3dslpn_translate_edge_integrand_r64
   public :: qa16_lap3dslp_translate_edge_integrand_r64, qa16_lap3dslp_edge_translate_r64
 #endif
@@ -876,12 +877,14 @@ contains
 
   ! Transpose the corrected DLPnn edge weights in the local patch frame.
   ! Share I_0, I_x, I_y, I_z and the six I_uv sets across the Hessian rows.
-  subroutine qa16_lap3ddlpnn_edge_translate_r64(m,tx,nbd,edge_basis,la,mu,omega,gradomega,hessomega,moments)
-    use qa16_arm_mod, only: qa16_arm_dlpnn_backward
+  subroutine qa16_lap3ddlpnn_edge_translate_r64(m,tx,nbd,edge_basis,la,mu,omega,gradomega,hessomega,moments, &
+                                               gradient_moments)
+    use qa16_arm_mod, only: qa16_arm_dlpnn_backward, qa16_arm_dlpnn_backward_grad
     integer(int64), intent(in) :: m,nbd
     real(real64), intent(in) :: tx(3,m),edge_basis(nbd,edge_width),la(3,0:9,m),mu(3,0:9,nbd,m)
     real(real64), intent(in) :: omega(m),gradomega(3,m),hessomega(3,3,m)
     real(real64), intent(out) :: moments(6*m,136,4)
+    real(real64), intent(out), optional :: gradient_moments(3*m,136,4)
     integer(int64), parameter :: dlpnn_edge_batch=16
     integer, parameter :: ix(6)=[1,1,1,2,2,3],iy(6)=[1,2,3,2,3,3]
     integer(int64) :: first,last,nt,j,t
@@ -896,7 +899,7 @@ contains
         complex(real64), allocatable :: ialpha(:,:,:,:)
         real(real64), allocatable :: weights(:,:,:,:),local_moments(:,:,:,:)
 
-        allocate(ialpha(4,ncoeff,0:9,nt),weights(nbd,3,0:9,nt),local_moments(nt,136,4,6))
+        allocate(ialpha(4,ncoeff,0:9,nt),weights(nbd,3,0:9,nt),local_moments(nt,136,4,merge(9,6,present(gradient_moments))))
         do j=1,nt
           t=first+j-1
           angle(0)=omega(t)
@@ -923,13 +926,99 @@ contains
         end do
         ! One 255-column harmonic product for all ten sets on NEON.
         call contract_direct_field_transposed(10*nt,nbd,edge_basis,weights,ialpha,.true.)
-        call qa16_arm_dlpnn_backward(nt,tx(:,first:last),ialpha,local_moments)
+        if (present(gradient_moments)) then
+          call qa16_arm_dlpnn_backward_grad(nt,tx(:,first:last),ialpha,local_moments(:,:,:,1:6),local_moments(:,:,:,7:9))
+          do l=1,3
+            gradient_moments((l-1)*m+first:(l-1)*m+last,:,:)=local_moments(:,:,:,6+l)
+          end do
+        else
+          call qa16_arm_dlpnn_backward(nt,tx(:,first:last),ialpha,local_moments)
+        end if
         do l=1,6
           moments((l-1)*m+first:(l-1)*m+last,:,:)=local_moments(:,:,:,l)
         end do
       end block
     end do
   end subroutine qa16_lap3ddlpnn_edge_translate_r64
+
+  ! Return H_line a and (J+J^T)a for local normal a. Keep the angular Hessian separate.
+  subroutine qa16_sto3ddlpn_translate_edge_integrand_r64(m,tx,normal,nbd,edge_basis,fit,la,mu,omega,gradomega, &
+                                                        line,gas,trace,sym_jac_a,info)
+    use qa16_arm_mod, only: qa16_arm_sto_dlpn_translate_edge
+    integer(int64), intent(in) :: m,nbd
+    real(real64), intent(in) :: tx(3,m),normal(3,m),edge_basis(nbd,edge_width),fit(5,136,4)
+    real(real64), intent(in) :: la(3,0:9,m),mu(3,0:9,nbd,m),omega(m),gradomega(3,m)
+    real(real64), intent(out) :: line(3,m),gas(0:9,m),trace(m),sym_jac_a(3,m)
+    integer, intent(out) :: info
+
+    info=qa16_arm_sto_dlpn_translate_edge(m,tx,normal,nbd,edge_basis,fit,la,mu,omega,gradomega,line,gas,trace,sym_jac_a)
+  end subroutine qa16_sto3ddlpn_translate_edge_integrand_r64
+
+  ! Project the six corrected second derivatives onto the local target normal
+  ! before the harmonic product. Keep the value and all three first derivatives.
+  subroutine qa16_sto3ddlpn_edge_translate_r64(m,tx,normal,nbd,edge_basis,la,mu,omega,gradomega,hessomega, &
+                                              moments,gradient_moments,info)
+    use qa16_arm_mod, only: qa16_arm_sto_dlpn_backward
+    integer(int64), intent(in) :: m,nbd
+    real(real64), intent(in) :: tx(3,m),normal(3,m),edge_basis(nbd,edge_width),la(3,0:9,m),mu(3,0:9,nbd,m)
+    real(real64), intent(in) :: omega(m),gradomega(3,m),hessomega(3,3,m)
+    real(real64), intent(out) :: moments(3*m,136,4),gradient_moments(3*m,136,4)
+    integer, intent(out) :: info
+    integer(int64), parameter :: edge_batch=16
+    integer, parameter :: slot(3,3)=reshape([4,5,6,5,7,8,6,8,9],[3,3])
+    integer(int64) :: first,last,nt,j,t
+    integer :: l,s,k,c,u,v,r
+    real(real64) :: angle(0:6),w(3),a(3)
+    complex(real64) :: f(3)
+    complex(real64), allocatable :: ialpha(:,:,:,:)
+    real(real64), allocatable :: weights(:,:,:,:),local_moments(:,:,:,:)
+
+    info=0
+    do first=1,m,edge_batch
+      last=min(first+edge_batch-1,m)
+      nt=last-first+1
+      allocate(ialpha(4,ncoeff,0:6,nt),weights(nbd,3,0:6,nt),local_moments(nt,136,4,6),stat=info)
+      if (info/=0) return
+      do j=1,nt
+        t=first+j-1
+        a=normal(:,t)
+        angle(0)=omega(t)
+        angle(1:3)=gradomega(:,t)
+        angle(4:6)=matmul((hessomega(:,:,t)+transpose(hessomega(:,:,t)))/2,a)
+        do s=0,6
+          if (s<=3) then
+            w=la(:,s,t)
+            do c=1,3
+              weights(:,c,s,j)=mu(c,s,:,t)
+            end do
+          else
+            u=slot(1,s-3)
+            v=slot(2,s-3)
+            r=slot(3,s-3)
+            w=a(1)*la(:,u,t)+a(2)*la(:,v,t)+a(3)*la(:,r,t)
+            do c=1,3
+              weights(:,c,s,j)=a(1)*mu(c,u,:,t)+a(2)*mu(c,v,:,t)+a(3)*mu(c,r,:,t)
+            end do
+          end if
+          ialpha(:,1,s,j)=0
+          do k=1,2
+            f=linear_basis(:,k)
+            ialpha(1,k+1,s,j)=sum(w*f)
+            ialpha(2:4,k+1,s,j)=angle(s)*f+[f(2)*w(3)-f(3)*w(2), &
+                 f(3)*w(1)-f(1)*w(3),f(1)*w(2)-f(2)*w(1)]
+          end do
+        end do
+      end do
+      call contract_direct_field_transposed(7*nt,nbd,edge_basis,weights,ialpha,.true.)
+      call qa16_arm_sto_dlpn_backward(nt,tx(:,first:last),normal(:,first:last),ialpha, &
+                                     local_moments(:,:,:,1:3),local_moments(:,:,:,4:6))
+      do l=1,3
+        moments((l-1)*m+first:(l-1)*m+last,:,:)=local_moments(:,:,:,l)
+        gradient_moments((l-1)*m+first:(l-1)*m+last,:,:)=local_moments(:,:,:,3+l)
+      end do
+      deallocate(ialpha,weights,local_moments)
+    end do
+  end subroutine qa16_sto3ddlpn_edge_translate_r64
 
   ! Both sets use degrees 1:15 for the gradient stencil. The chi value
   ! contribution uses the negative of the K3-corrected alpha product through

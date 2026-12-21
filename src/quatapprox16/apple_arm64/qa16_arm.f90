@@ -7,11 +7,13 @@ module qa16_arm_mod
   public :: qa16_arm_sme_available, qa16_arm_edge_fields, qa16_arm_translate, qa16_arm_omegasdlp
   public :: qa16_arm_quaternion_factor, qa16_arm_quaternion_solve_adjoint, qa16_arm_quaternion_solve, &
        qa16_arm_compensated_residual
-  public :: qa16_arm_build_matrix, qa16_arm_edge_gradients, qa16_arm_gemm
+  public :: qa16_arm_build_matrix, qa16_arm_fit_trace3, qa16_arm_edge_gradients, qa16_arm_gemm
+  public :: qa16_arm_sto_slpn_traces
   public :: qa16_arm_edge_harmonics, qa16_arm_dlp_edge_moments
   public :: qa16_arm_dlp_translate_edge, qa16_arm_dlp_edge_translate
   public :: qa16_arm_dlpn_translate_edge, qa16_arm_dlpn_backward
-  public :: qa16_arm_dlpnn_translate_edge, qa16_arm_dlpnn_backward
+  public :: qa16_arm_dlpnn_translate_edge, qa16_arm_dlpnn_backward, qa16_arm_dlpnn_backward_grad
+  public :: qa16_arm_sto_dlpn_translate_edge, qa16_arm_sto_dlpn_backward
   public :: qa16_arm_slpn_translate_edge
   public :: qa16_arm_slp_translate_edge, qa16_arm_slp_edge_translate
   public :: qa16_arm_quaternion_leaf, qa16_arm_pack_pair
@@ -50,6 +52,14 @@ module qa16_arm_mod
       integer(c_int64_t), value :: m, nbd
       real(c_double), intent(in) :: tx(*), edge_basis(*), a(*), la(*), mu(*)
       real(c_double), intent(out) :: line(*), gas(*)
+    end function
+
+    integer(c_int) function qa16_arm_sto_dlpn_translate_edge(m,tx,normal,nbd,edge_basis,fit,la,mu,omega,gradomega, &
+         line,gas,trace,sym_jac_a) bind(C,name='qa16_arm_sto_dlpn_translate_edge')
+      import :: c_int, c_int64_t, c_double
+      integer(c_int64_t), value :: m, nbd
+      real(c_double), intent(in) :: tx(*), normal(*), edge_basis(*), fit(*), la(*), mu(*), omega(*), gradomega(*)
+      real(c_double), intent(out) :: line(*), gas(*), trace(*), sym_jac_a(*)
     end function
 
     integer(c_int) function qa16_arm_slpn_translate_edge(m,tx,nbd,sxbd,dsxbd,edge_basis,a,g1,g3,gas,work,f0) &
@@ -161,6 +171,22 @@ module qa16_arm_mod
       real(c_double), intent(out) :: rows(*)
     end subroutine
 
+    subroutine qa16_arm_dlpnn_backward_grad(m,tx,moments,rows,gradient) bind(C,name='qa16_arm_dlpnn_backward_grad')
+      import :: c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(*)
+      complex(c_double_complex), intent(in) :: moments(*)
+      real(c_double), intent(out) :: rows(*), gradient(*)
+    end subroutine
+
+    subroutine qa16_arm_sto_dlpn_backward(m,tx,normal,moments,rows,gradient) bind(C,name='qa16_arm_sto_dlpn_backward')
+      import :: c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(*), normal(*)
+      complex(c_double_complex), intent(in) :: moments(*)
+      real(c_double), intent(out) :: rows(*), gradient(*)
+    end subroutine
+
     ! quaternion_factor on NEON with the trailing update on SME or dgemm; -1
     ! leaves lu unchanged for a nonfinite entry.
     integer(c_int) function qa16_arm_quaternion_factor(n,lu,pivots,block_size) &
@@ -219,6 +245,20 @@ module qa16_arm_mod
       real(c_double), intent(in) :: sx(*)
       real(c_double), intent(out) :: md(*)
     end subroutine
+
+    subroutine qa16_arm_fit_trace3(m,x,a,grad,values) bind(C,name='qa16_arm_fit_trace3')
+      import :: c_int64_t, c_double
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: x(3,m), a(4,136,3)
+      real(c_double), intent(out) :: grad(136,3,3), values(m-136,3)
+    end subroutine
+
+    integer(c_int) function qa16_arm_sto_slpn_traces(nedge,x,a,grad,values) bind(C,name='qa16_arm_sto_slpn_traces')
+      import :: c_int, c_double
+      integer(c_int), value :: nedge
+      real(c_double), intent(in) :: x(3,136+nedge), a(4,136,544)
+      real(c_double), intent(out) :: grad(136,3,544), values(nedge,544)
+    end function
 
     ! C (=, +=, -=) A*B for mode 0, 1, -1: A(lda,K) column-major, B with row k
     ! at B(1+k*ldb), C(ldc,N) of doubles (complex C as its real pairs); each

@@ -1447,7 +1447,8 @@ float64x2_t dlpnn_second(const dlpnn_sum *s, int n, int p, int c, int l)
 /* W_uv = T^T I_uv + T_u^T I_v + T_v^T I_u + T_uv^T I_0.
  * Translate each I_u once through degree 15 and I_0 once through degree 14.
  * Only T^T I_uv requires a separate translation for each Hessian entry. */
-void qa16_arm_dlpnn_backward(int64_t m, const double *tx, const double *restrict moments, double *restrict rows)
+void qa16_arm_dlpnn_backward_grad(int64_t m, const double *tx, const double *restrict moments,
+                                  double *restrict rows, double *restrict gradient)
 {
     enum { SLOT = 8 * NCOEFF, TARGET = 10 * SLOT };
     static const int axes[6][2] = {{0,0}, {0,1}, {0,2}, {1,1}, {1,2}, {2,2}};
@@ -1463,6 +1464,28 @@ void qa16_arm_dlpnn_backward(int64_t m, const double *tx, const double *restrict
         for (int axis = 0; axis < 3; ++axis) {
             const int offset = (axis + 1) * SLOT;
             dlpnn_translate(a + offset, b + offset, modes, 1, grad[axis]);
+        }
+        if (gradient) {
+            /* W_u = T^T I_u + T_u^T I_0. All axes share the lowered I_0 translation. */
+            dlpnn_translate(a, b, modes, 1, hess);
+            for (int axis = 0; axis < 3; ++axis) {
+                float64x2_t om[NSOURCE][4] = {0};
+                for (int row = 1; row < NCOEFF; ++row) {
+                    const int r = 8 * row + (axis + 1) * SLOT;
+                    accumulate_dlp_row(row, a + r, b + r, h, om);
+                }
+                for (int n = 1; n <= NTERMS; ++n)
+                    for (int p = 1; p <= n; ++p) {
+                        const int k = n * (n - 1) / 2 + p - 1;
+                        for (int c = 0; c < 4; ++c) {
+                            const float64x2_t sum = om[k][c] + dlpnn_first(hess, n - 1, p, c, axis);
+                            const float64x2_t value = vmulq_n_f64(sum, col_factor[0][k]);
+                            double *dst = gradient + j + m * (k + NSOURCE * (c + 4 * axis));
+                            if (both) vst1q_f64(dst, value);
+                            else vst1q_lane_f64(dst, value, 0);
+                        }
+                    }
+            }
         }
         dlpnn_weight_modes(h, 2, modes);
         dlpnn_translate(a, b, modes, 2, hess);
@@ -1487,6 +1510,406 @@ void qa16_arm_dlpnn_backward(int64_t m, const double *tx, const double *restrict
                     }
                 }
         }
+    }
+}
+
+void qa16_arm_dlpnn_backward(int64_t m, const double *tx, const double *moments, double *rows)
+{
+    qa16_arm_dlpnn_backward_grad(m, tx, moments, rows, NULL);
+}
+
+/* ---- Stokes DLP traction, forward LocLoc. ----
+ * Freeze the scalar density eta.F - xi.F at each target before differentiating.
+ * The three passes share a sparse traversal and the paired displacement modes. */
+static uint8_t sto_degree[DLPNN_MODES];
+static pthread_once_t sto_degree_once = PTHREAD_ONCE_INIT;
+
+static void make_sto_degrees(void)
+{
+    pthread_once(&dlp_once, make_dlp_tables);
+    for (int d = 0; d < NTERMS; ++d) {
+        for (int q = 1; q <= d; ++q) {
+            const int i = d * (d - 1) / 2 + q - 1;
+            sto_degree[i] = sto_degree[MODES1 + i] = d;
+        }
+        for (int i = d * d; i < (d + 1) * (d + 1); ++i) sto_degree[2 * MODES1 + i] = d;
+    }
+    for (int i = 0; i < DLP_PAIRS; ++i) sto_degree[OMEGA_MODES + i] = sto_degree[dlp_pairs[i].first];
+}
+
+/* Specialize the pass count and skip the zero half of each one-sided mode. */
+static inline __attribute__((always_inline))
+void sto_frozen_terms(int first, int end, int passes, int real_part, int imag_part,
+                      const float64x2_t a[][4], const dlp_mode modes[][3], dlpnn_sum sum[3])
+{
+    #pragma clang loop unroll(disable)
+    for (int t = first; t < end; ++t) {
+        const dlp_term term = dlp_terms[t];
+        const dlp_mode *v = modes[term.mode];
+        #pragma clang loop unroll(full)
+        for (int pass = 0; pass < passes; ++pass) {
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) {
+                if (real_part) sum[pass].re[c] = vfmaq_f64(sum[pass].re[c], a[term.col][c], v[pass].im);
+                if (imag_part) sum[pass].im[c] = vfmaq_f64(sum[pass].im[c], a[term.col][c], v[pass].re);
+            }
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+void sto_frozen_row(dlp_range range, int passes, const float64x2_t a[][4],
+                    const dlp_mode modes[][3], dlpnn_sum sum[3])
+{
+    sto_frozen_terms(range.start, range.real_only, passes, 1, 1, a, modes, sum);
+    sto_frozen_terms(range.real_only, range.imag_only, passes, 1, 0, a, modes, sum);
+    sto_frozen_terms(range.imag_only, range.end, passes, 0, 1, a, modes, sum);
+}
+
+void qa16_arm_sto_dlpn_frozen(int count, const double *tx, const double *fit, double *at)
+{
+    enum { WIDTH = 8 * NCOEFF };
+    pthread_once(&sto_degree_once, make_sto_degrees);
+    for (int j = 0; j < count; j += 2) {
+        const int both = j + 1 < count;
+        float64x2_t a[NSOURCE][4], x[3];
+        for (int i = 0; i < 3; ++i) x[i] = (float64x2_t){tx[3*j+i], tx[3*(j+both)+i]};
+        for (int k = 0; k < NSOURCE; ++k)
+            for (int c = 0; c < 4; ++c) {
+                const double *q = fit + 5 * (NSOURCE * c + k);
+                float64x2_t u = vdupq_n_f64(q[3]);
+                for (int i = 0; i < 3; ++i) u = vfmsq_n_f64(u, x[i], q[i]);
+                a[k][c] = vmulq_n_f64(u, c ? -col_factor[0][k] : col_factor[0][k]);
+            }
+
+        dlp_mode h[DLPNN_MODES] = {0}, modes[DLPNN_MODES][3];
+        dlp_displacements(1 + both, tx + 3*j, h);
+        for (int i = 0; i < DLPNN_MODES; ++i) {
+            modes[i][0] = h[i];
+            for (int pass = 1; pass < 3; ++pass) {
+                const double scale = sto_degree[i] + pass;
+                modes[i][pass].re = vmulq_n_f64(modes[i][pass-1].re, scale);
+                modes[i][pass].im = vmulq_n_f64(modes[i][pass-1].im, scale);
+            }
+        }
+        for (int row = 1; row < NCOEFF; ++row) {
+            dlpnn_sum sum[3] = {0};
+            const dlp_range range = dlp_rows[row];
+            /* The first and second derivative passes start at degrees 2 and 3. */
+            if (row < 3) sto_frozen_row(range, 1, a, modes, sum);
+            else if (row < 6) sto_frozen_row(range, 2, a, modes, sum);
+            else sto_frozen_row(range, 3, a, modes, sum);
+            for (int pass = 0; pass < 3; ++pass)
+                for (int c = 0; c < 4; ++c) {
+                    double *dst = at + WIDTH * (count * pass + j) + 8 * row + 2 * c;
+                    const float64x2_t re = vmulq_n_f64(sum[pass].re[c], row_factor[0][row]);
+                    const float64x2_t im = range.imag_only > range.real_only ? vdupq_n_f64(0.0)
+                                          : vmulq_n_f64(sum[pass].im[c], row_factor[0][row]);
+                    vst1q_f64(dst, vzip1q_f64(re, im));
+                    if (both) vst1q_f64(dst + WIDTH, vzip2q_f64(re, im));
+                }
+        }
+    }
+}
+
+/* One scalar trace component or the tangential quaternion. Translate degrees
+ * 1:4 explicitly. Higher degrees use a single map per fit for the whole leaf. */
+double *qa16_arm_sto_dlpn_gradient(int64_t m, const double *tx, const double *fit, int rhs,
+                                  int64_t pitch, degree_block *block, double **low, double **z)
+{
+    enum { LOW = 8 * QA16_DLP_LOW, MODES = QA16_DLP_MODES };
+    pthread_once(&tables_once, make_tables);
+    const int64_t weight_count = degree_layout(block, 1);
+    const int ld = pitch < CHUNK ? (int)pitch : CHUNK;
+    const size_t fixed = weight_count + (REAL_MODES + IMAG_MODES + LOW) * ld;
+    if ((uint64_t)pitch > (SIZE_MAX / sizeof(double) - fixed) / (2 * (LOW + MODES))) return NULL;
+    double *weights = calloc(fixed + 2 * pitch * (LOW + MODES), sizeof(double));
+    if (!weights) return NULL;
+    double *hr = weights + weight_count, *hi = hr + REAL_MODES * ld, *re = hi + IMAG_MODES * ld;
+    *low = weights + fixed;
+    *z = *low + 2 * pitch * LOW;
+
+    double coeff[4 * NSOURCE];
+    for (int k = 0; k < NSOURCE; ++k)
+        for (int c = 0; c < 4; ++c) {
+            const double v = fit[rhs + 5 * (k + NSOURCE * c)];
+            coeff[4*k+c] = c ? -v : v;
+        }
+    harmonic_weights(coeff, block, weights, 0);
+    for (int64_t j = 0; j < m; j += CHUNK) {
+        const int count = m - j < CHUNK ? (int)(m - j) : CHUNK;
+        displacement_harmonics(count, tx + 3*j, hr, hi, ld, NTERMS - 1);
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) {
+                for (int d = 0; d < NTERMS; ++d) {
+                    double *r = hr + ld * d * (d + 1) / 2, *i = hi + ld * d * (d - 1) / 2;
+                    for (int k = 0; k < (d + 1) * ld; k += 2)
+                        vst1q_f64(r + k, vmulq_n_f64(vld1q_f64(r + k), d + 1));
+                    for (int k = 0; k < d * ld; k += 2)
+                        vst1q_f64(i + k, vmulq_n_f64(vld1q_f64(i + k), d + 1));
+                }
+            }
+            const int64_t offset = pass * pitch + j;
+            pack_displacements(count, hr, hi, ld, *z + offset * MODES);
+            translate_dlp_degrees(count, block, weights, hr, hi, ld, re, *low + offset * LOW, QA16_DLP_SPLIT);
+        }
+    }
+    return weights;
+}
+
+/* ---- Stokes DLP traction, backward LocLoc. ----
+ * Group the existing sparse translation by output column. A pair of
+ * adjacent columns can load the same row of three moment sets just once. */
+typedef struct { uint16_t row, mode; } sto_term;
+typedef struct { uint16_t row, left, right; } sto_pair;
+typedef struct {
+    int start[NSOURCE + 1], pair_start[NSOURCE / 2 + 1];
+    sto_term terms[OMEGA_TERMS];
+    sto_pair pairs[OMEGA_TERMS];
+} sto_columns;
+typedef struct { uint8_t first[3], second[5]; double sign; } sto_stencil;
+typedef struct { float64x2_t value[NSOURCE][4]; } sto_result;
+
+static sto_columns sto_layout[3];
+static sto_stencil sto_shift[NSOURCE];
+static pthread_once_t sto_backward_once = PTHREAD_ONCE_INIT;
+
+static void make_sto_backward(void)
+{
+    pthread_once(&dlpnn_once, make_dlpnn_tables);
+    for (int n = 1; n <= NTERMS; ++n)
+        for (int p = 1; p <= n; ++p) {
+            sto_stencil *s = &sto_shift[n * (n - 1) / 2 + p - 1];
+            /* Zero is the empty column. At p=1 the p-2 term uses signed order -1. */
+            for (int i = -1; i <= 1; ++i)
+                s->first[i+1] = n > 1 && p+i < n ? dlpnn_index(n-1, p+i) : 0;
+            for (int i = -2; i <= 2; ++i)
+                s->second[i+2] = n > 2 && abs(p+i) <= n-2 ? dlpnn_index(n-2, abs(p+i)) : 0;
+            s->sign = p == 1 ? -1.0 : 1.0;
+        }
+
+    for (int order = 0; order <= 2; ++order) {
+        sto_columns *layout = &sto_layout[order];
+        const dlp_term *src = order ? dlpnn_terms[order-1] : dlp_terms;
+        const int rows = dlpnn_index(NTERMS - order + 1, 0);
+        const int pad = order ? DLPNN_MODES + NSOURCE : DLPNN_MODES;
+        int cursor[NSOURCE];
+        for (int row = 1; row < rows; ++row) {
+            const int begin = order ? dlpnn_start[order-1][row] : dlp_rows[row].start;
+            const int end = order ? dlpnn_start[order-1][row+1] : dlp_rows[row].end;
+            for (int i = begin; i < end; ++i) ++layout->start[src[i].col+1];
+        }
+        for (int k = 0; k < NSOURCE; ++k) {
+            cursor[k] = layout->start[k];
+            layout->start[k+1] += layout->start[k];
+        }
+        for (int row = 1; row < rows; ++row) {
+            const int begin = order ? dlpnn_start[order-1][row] : dlp_rows[row].start;
+            const int end = order ? dlpnn_start[order-1][row+1] : dlp_rows[row].end;
+            for (int i = begin; i < end; ++i)
+                layout->terms[cursor[src[i].col]++] = (sto_term){row, src[i].mode};
+        }
+        int used = 0;
+        for (int k = 0; k < NSOURCE; k += 2) {
+            layout->pair_start[k/2] = used;
+            int x = layout->start[k], y = layout->start[k+1];
+            while (x < layout->start[k+1] || y < layout->start[k+2]) {
+                const int rx = x < layout->start[k+1] ? layout->terms[x].row : NCOEFF;
+                const int ry = y < layout->start[k+2] ? layout->terms[y].row : NCOEFF;
+                const int row = rx < ry ? rx : ry;
+                const int left = rx == row ? layout->terms[x++].mode : pad;
+                const int right = ry == row ? layout->terms[y++].mode : pad;
+                layout->pairs[used++] = (sto_pair){row, left, right};
+            }
+        }
+        layout->pair_start[NSOURCE/2] = used;
+    }
+}
+
+static inline __attribute__((always_inline))
+void sto_pack_moments(const double *a, const double *b, dlpnn_sum *packed, int sets, int rows)
+{
+    for (int row = 1; row < rows; ++row) {
+        const double s = row_factor[0][row];
+        for (int k = 0; k < sets; ++k)
+            for (int c = 0; c < 4; ++c) {
+                const int t = k * 8 * NCOEFF + 8 * row + 2 * c;
+                const float64x2_t u = vld1q_f64(a+t), v = vld1q_f64(b+t);
+                packed[sets*row+k].re[c] = vmulq_n_f64(vzip1q_f64(u, v), c ? -s : s);
+                packed[sets*row+k].im[c] = vmulq_n_f64(vzip2q_f64(u, v), c ? -s : s);
+            }
+    }
+}
+
+/* All three I_u share the degree-15 translation. Keep real and imaginary
+ * parts for the mixed terms T_v^T I_u + T_u^T I_v. */
+static void sto_lower_gradients(const double *a, const double *b, const dlpnn_mode *restrict modes,
+                                dlpnn_sum out[3][NSOURCE])
+{
+    const sto_columns *layout = &sto_layout[1];
+    dlpnn_sum packed[3 * NSOURCE];
+    sto_pack_moments(a, b, packed, 3, NSOURCE);
+    for (int col = 0; col < NSOURCE; ++col) {
+        dlpnn_sum sum[3] = {0};
+        #pragma clang loop unroll(disable)
+        for (int i = layout->start[col]; i < layout->start[col+1]; ++i) {
+            const sto_term term = layout->terms[i];
+            const dlpnn_mode z = modes[term.mode];
+            const dlpnn_sum *w = packed + 3 * term.row;
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 3; ++k) {
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 4; ++c) {
+                    sum[k].im[c] = vfmaq_f64(vfmaq_f64(sum[k].im[c], z.ri, w[k].re[c]), z.ii, w[k].im[c]);
+                    sum[k].re[c] = vfmaq_f64(vfmaq_f64(sum[k].re[c], z.rr, w[k].re[c]), z.ir, w[k].im[c]);
+                }
+            }
+        }
+        for (int k = 0; k < 3; ++k) out[k][col] = sum[k];
+    }
+}
+
+/* Apply T^T to the three gradient sets or to the three normal projections. */
+static void sto_translate_three(const double *a, const double *b, const dlp_mode *restrict modes,
+                                sto_result out[3])
+{
+    const sto_columns *layout = &sto_layout[0];
+    dlpnn_sum packed[3 * NCOEFF];
+    sto_pack_moments(a, b, packed, 3, NCOEFF);
+    for (int col = 0; col < NSOURCE; col += 2) {
+        float64x2_t left[3][4] = {0}, right[3][4] = {0};
+        #pragma clang loop unroll(disable)
+        for (int i = layout->pair_start[col/2]; i < layout->pair_start[col/2+1]; ++i) {
+            const sto_pair pair = layout->pairs[i];
+            const dlp_mode x = modes[pair.left], y = modes[pair.right];
+            const dlpnn_sum *w = packed + 3 * pair.row;
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 3; ++k) {
+                #pragma clang loop unroll(full)
+                for (int c = 0; c < 4; ++c) {
+                    left[k][c] = vfmaq_f64(vfmaq_f64(left[k][c], x.im, w[k].re[c]), x.re, w[k].im[c]);
+                    right[k][c] = vfmaq_f64(vfmaq_f64(right[k][c], y.im, w[k].re[c]), y.re, w[k].im[c]);
+                }
+            }
+        }
+        for (int k = 0; k < 3; ++k)
+            for (int c = 0; c < 4; ++c) {
+                out[k].value[col][c] = left[k][c];
+                out[k].value[col+1][c] = right[k][c];
+            }
+    }
+}
+
+/* Lower I_0 once for each derivative order. */
+static inline __attribute__((always_inline))
+void sto_lower_value(const double *a, const double *b, const dlpnn_mode *restrict modes,
+                     int order, dlpnn_sum out[NSOURCE])
+{
+    const sto_columns *layout = &sto_layout[order];
+    const int count = dlpnn_index(NTERMS - order + 1, 0);
+    dlpnn_sum packed[NSOURCE];
+    sto_pack_moments(a, b, packed, 1, count);
+    for (int col = 0; col < count; col += 2) {
+        dlpnn_sum left = {0}, right = {0};
+        #pragma clang loop unroll(disable)
+        for (int i = layout->pair_start[col/2]; i < layout->pair_start[col/2+1]; ++i) {
+            const sto_pair pair = layout->pairs[i];
+            const dlpnn_mode x = modes[pair.left], y = modes[pair.right];
+            const dlpnn_sum w = packed[pair.row];
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) {
+                left.im[c] = vfmaq_f64(vfmaq_f64(left.im[c], x.ri, w.re[c]), x.ii, w.im[c]);
+                left.re[c] = vfmaq_f64(vfmaq_f64(left.re[c], x.rr, w.re[c]), x.ir, w.im[c]);
+                right.im[c] = vfmaq_f64(vfmaq_f64(right.im[c], y.ri, w.re[c]), y.ii, w.im[c]);
+                right.re[c] = vfmaq_f64(vfmaq_f64(right.re[c], y.rr, w.re[c]), y.ir, w.im[c]);
+            }
+        }
+        out[col] = left;
+        out[col+1] = right;
+    }
+}
+
+static inline __attribute__((always_inline))
+void sto_first(const dlpnn_sum *s, const uint8_t *p, int c, float64x2_t v[3])
+{
+    v[0] = -s[p[1]].im[c];
+    v[1] = 0.5 * (s[p[0]].im[c] - s[p[2]].im[c]);
+    v[2] = 0.5 * (s[p[0]].re[c] + s[p[2]].re[c]);
+}
+
+static inline __attribute__((always_inline))
+void sto_second(const dlpnn_sum *s, const sto_stencil *shift, int c, float64x2_t v[6])
+{
+    const uint8_t *p = shift->second;
+    v[0] = s[p[2]].im[c];
+    v[1] = -0.5 * (s[p[1]].im[c] - s[p[3]].im[c]);
+    v[2] = -0.5 * (s[p[1]].re[c] + s[p[3]].re[c]);
+    const float64x2_t ends = 0.25 * (s[p[0]].im[c] + s[p[4]].im[c]);
+    v[3] = ends - 0.5 * v[0];
+    v[4] = 0.25 * (shift->sign * s[p[0]].re[c] - s[p[4]].re[c]);
+    v[5] = -ends - 0.5 * v[0];
+}
+
+void qa16_arm_sto_dlpn_backward(int64_t m, const double *tx, const double *normal,
+                               const double *restrict moments, double *restrict rows, double *restrict gradient)
+{
+    enum { SLOT = 8 * NCOEFF, TARGET = 7 * SLOT };
+    static const int slot[3][3] = {{0,1,2}, {1,3,4}, {2,4,5}};
+    pthread_once(&sto_backward_once, make_sto_backward);
+    for (int64_t j = 0; j < m; j += 2) {
+        const int both = j + 1 < m;
+        const double *a = moments + TARGET * j, *b = a + TARGET * both;
+        /* The extra zero mode pads a missing member of a column pair. */
+        dlp_mode h[DLPNN_MODES + 1];
+        h[DLPNN_MODES] = (dlp_mode){0};
+        dlpnn_mode modes[DLPNN_MODES + NSOURCE + 1] = {0};
+        dlpnn_sum grad[3][NSOURCE], value[NSOURCE];
+        sto_result result[3];
+        dlp_displacements(1 + both, tx + 3*j, h);
+        dlpnn_weight_modes(h, 1, modes);
+        sto_lower_gradients(a + SLOT, b + SLOT, modes, grad);
+        sto_lower_value(a, b, modes, 1, value);
+        sto_translate_three(a + SLOT, b + SLOT, h, result);
+
+        /* W_u = T^T I_u + T_u^T I_0. */
+        for (int k = 0; k < NSOURCE; ++k)
+            for (int c = 0; c < 4; ++c) {
+                float64x2_t v[3];
+                sto_first(value, sto_shift[k].first, c, v);
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 3; ++i) {
+                    const float64x2_t w = vmulq_n_f64(result[i].value[k][c] + v[i], col_factor[0][k]);
+                    double *dst = gradient + j + m * (k + NSOURCE * (c + 4*i));
+                    if (both) vst1q_f64(dst, w);
+                    else vst1q_lane_f64(dst, w, 0);
+                }
+            }
+
+        /* The last three sets already contain sum_v normal_v I_uv.
+         * Apply the same projection to the remaining product-rule terms. */
+        dlpnn_weight_modes(h, 2, modes);
+        sto_lower_value(a, b, modes, 2, value);
+        sto_translate_three(a + 4*SLOT, b + 4*SLOT, h, result);
+        float64x2_t direction[3];
+        for (int i = 0; i < 3; ++i)
+            direction[i] = (float64x2_t){normal[3*j+i], normal[3*(j+both)+i]};
+        for (int k = 0; k < NSOURCE; ++k)
+            for (int c = 0; c < 4; ++c) {
+                float64x2_t v[3][3], w[6];
+                for (int i = 0; i < 3; ++i) sto_first(grad[i], sto_shift[k].first, c, v[i]);
+                sto_second(value, &sto_shift[k], c, w);
+                #pragma clang loop unroll(full)
+                for (int l = 0; l < 3; ++l) {
+                    float64x2_t sum = result[l].value[k][c];
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < 3; ++i)
+                        sum = vfmaq_f64(sum, direction[i], v[i][l] + v[l][i] + w[slot[l][i]]);
+                    const float64x2_t projected = vmulq_n_f64(sum, col_factor[0][k]);
+                    double *dst = rows + j + m * (k + NSOURCE * (c + 4*l));
+                    if (both) vst1q_f64(dst, projected);
+                    else vst1q_lane_f64(dst, projected, 0);
+                }
+            }
     }
 }
 
