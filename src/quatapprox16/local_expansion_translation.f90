@@ -1,17 +1,16 @@
 module local_expansion_translation_mod
   use, intrinsic :: iso_fortran_env, only: real64, int32, int64
 #ifdef QUATAPPROX16_APPLE_ARM64
-  use qa16_arm_mod, only: qa16_arm_sme_available, qa16_arm_translate, qa16_arm_omegasdlp
-#endif
-#ifdef QUATAPPROX16_LINUX_X86
-  use qa16_x86_mod, only: qa16_x86_available, qa16_x86_gemm, qa16_x86_pack_translation, &
-       qa16_x86_displacement, qa16_x86_omegasdlp
+  use qa16_arm_mod, only: qa16_arm_translate, qa16_arm_omegasdlp
+#elif defined(QUATAPPROX16_LINUX_X86)
+  use qa16_x86_mod, only: qa16_x86_translate, qa16_x86_omegasdlp
 #endif
   implicit none
   private
   public :: qa16_lap3ddlp_translate_r64, qa16_lap3dslp_translate_r64, qa16_solid_harmonics_r64
   public :: qa16_lap3ddlpn_translate_r64, qa16_omegasdlp_r64
   public :: qa16_lap3ddlpnn_translate_r64
+  public :: translate_batched  ! Used by the edge projection, not re-exported by qa16_lap3d_mod.
 
   integer, parameter :: nterms=16, nsource=136, ncoeff=153, nmodes=(nterms+1)**2
   ! The harmonic axes of the global axes x, y, z: harmonics take x([2,3,1]).
@@ -71,8 +70,9 @@ contains
       return
     end if
 #ifdef QUATAPPROX16_APPLE_ARM64
-    ! The Apple backend selects NEON or SME for the per-degree products.
     call qa16_arm_translate(m,tx,a,at,0,0)
+#elif defined(QUATAPPROX16_LINUX_X86)
+    call qa16_x86_translate(m,tx,a,at,0,0)
 #else
     call translate_batched(m,tx,a,at,.false.,.false.)
 #endif
@@ -92,11 +92,9 @@ contains
       call translate_direct(m,tx,a,at,.true.,.false.)
       return
     end if
-#ifdef QUATAPPROX16_APPLE_ARM64
-    if (qa16_arm_sme_available() /= 0) then
-      call qa16_arm_translate(m,tx,a,at,1,0)
-      return
-    end if
+#ifdef QUATAPPROX16_LINUX_X86
+    call qa16_x86_translate(m,tx,a,at,1,0)
+    return
 #endif
     call translate_batched(m,tx,a,at,.true.,.false.)
   end subroutine
@@ -116,11 +114,9 @@ contains
       call translate_direct(m,tx,a,at,.false.,.true.)
       return
     end if
-#ifdef QUATAPPROX16_APPLE_ARM64
-    if (qa16_arm_sme_available() /= 0) then
-      call qa16_arm_translate(m,tx,a,at,0,1)
-      return
-    end if
+#ifdef QUATAPPROX16_LINUX_X86
+    call qa16_x86_translate(m,tx,a,at,0,1)
+    return
 #endif
     call translate_batched(m,tx,a,at,.false.,.true.)
   end subroutine
@@ -250,15 +246,12 @@ contains
     is_gradient=.false.
     if (present(gradient)) is_gradient=gradient
 #ifdef QUATAPPROX16_APPLE_ARM64
-    ! The same sums on SME, or NEON, with the factors split by row, mode and column.
+    ! Split the factors by row, mode and column.
     call qa16_arm_omegasdlp(m,tx,moments,omega,merge(1,0,is_slp),merge(1,0,is_gradient))
     return
-#endif
-#ifdef QUATAPPROX16_LINUX_X86
-    if (qa16_x86_available() /= 0) then
-      call qa16_x86_omegasdlp(m,tx,moments,omega,merge(1_int32,0_int32,is_slp),merge(1_int32,0_int32,is_gradient))
-      return
-    end if
+#elif defined(QUATAPPROX16_LINUX_X86)
+    call qa16_x86_omegasdlp(m,tx,moments,omega,merge(1,0,is_slp),merge(1,0,is_gradient))
+    return
 #endif
     first_degree=merge(0,1,is_slp)
     slots=merge(4,1,is_gradient)
@@ -345,11 +338,15 @@ contains
   ! most 15; slp adds the degree-zero row, which uses degree 16. With gradient
   ! each target takes four columns of at, the translation and its derivatives
   ! in tx(1:3): the same weights on the harmonics' derivatives.
-  subroutine translate_batched(m, tx, a, at, slp, gradient)
+  ! For edge projection, modes holds the displacement harmonics of each pass.
+  ! With modes(144,m,passes), at has 144 + m*passes columns. The first 144
+  ! hold degree 5:16 weights, followed by the low degrees for each pass.
+  subroutine translate_batched(m, tx, a, at, slp, gradient, modes)
     integer(int64), intent(in) :: m
     real(real64), intent(in) :: tx(3,m), a(4,nsource)
     complex(real64), intent(out) :: at(4,ncoeff,*)
     logical, intent(in) :: slp, gradient
+    real(real64), optional, intent(out) :: modes(:,:,:)
     integer(int32), parameter :: rows=4*ncoeff, real_modes=nsource
     integer(int64), parameter :: chunk_size=64_int64
     real(real64) :: legendre_first(0:nterms,0:nterms), legendre_second(0:nterms,0:nterms)
@@ -359,15 +356,10 @@ contains
     complex(real64) :: harmonics(0:nterms,-nterms:nterms), gradients(3,0:nterms,-nterms:nterms), harmonic
     integer(int64) :: t, chunk_start, chunk_count, column, columns
     integer :: l, k, n, p, row, col, degree, q, c, real_mode, imag_mode, lo, width, maxdegree, first_degree
-    integer :: slots, s
+    integer :: slots, s, last_degree, pass, passes, nr, ni, offset
+    integer(int64) :: dest
     integer(int32) :: imag_modes
-#ifdef QUATAPPROX16_LINUX_X86
-    logical :: use_x86
-#endif
 
-#ifdef QUATAPPROX16_LINUX_X86
-    use_x86=qa16_x86_available() /= 0
-#endif
     first_degree=merge(0,1,slp)
     slots=merge(4,1,gradient)
     imag_modes=int((nterms-first_degree)*(nterms-first_degree+1)/2,int32)
@@ -418,17 +410,35 @@ contains
         end do
       end do
     end do
+    last_degree=nterms
+    passes=1
+    offset=0
+    if (present(modes)) then
+      passes=size(modes,3)
+      last_degree=4
+      offset=(nterms-last_degree)**2
+      if (gradient.or.size(modes,1)/=offset.or.size(modes,2)/=m.or.passes<1.or.passes>3.or.(slp.and.passes>1)) &
+        error stop 'quatapprox16: invalid edge translation dimensions'
+      lo=(last_degree+1)*(last_degree+2)/2+1
+      ! Re(H) multiplies the imaginary rows and Im(H) the real rows.
+      at(:,:,:offset)=0
+      do degree=0,nterms-last_degree-1
+        nr=degree*(degree+1)/2+1
+        ni=degree*(degree-1)/2+1
+        do p=0,degree
+          do row=lo,(nterms-degree+1)*(nterms-degree+2)/2
+            k=4*(row-1)+1
+            at(:,row,degree**2+p+1)=cmplx(0.0_real64,imag_weights(k:k+3,nr+p),real64)
+            if (p>0) at(:,row,degree**2+degree+p+1)=real_weights(k:k+3,ni+p-1)
+          end do
+        end do
+      end do
+    end if
     ! Bound temporary storage and evaluate by output degree. A degree-l
     ! output uses displacement harmonics of degree at most 16-l.
     do chunk_start=1,m,chunk_size
       chunk_count=min(chunk_size,m-chunk_start+1)
       columns=slots*chunk_count
-#ifdef QUATAPPROX16_LINUX_X86
-      if (use_x86) then
-        call qa16_x86_displacement(chunk_count,tx(1,chunk_start),harmonic_real,harmonic_imag,real_modes,imag_modes, &
-             int(nterms-first_degree,int32),int(slots,int32))
-      else
-#endif
       do t=1,chunk_count
         if (gradient) then
           call solid_harmonics(-tx([2,3,1],chunk_start+t-1),legendre_first,legendre_second,harmonics,gradients)
@@ -448,32 +458,40 @@ contains
           end do
         end do
       end do
-#ifdef QUATAPPROX16_LINUX_X86
-      end if
-#endif
-      shifted_real=0.0_real64
-      shifted_imag=0.0_real64
-      do l=first_degree,nterms
-        lo=4*l*(l+1)/2+1
-        width=4*(l+1)
-        maxdegree=nterms-l
-        if (l < nterms) call translation_product(int(width,int32),int(maxdegree*(maxdegree+1)/2,int32), &
-             real_weights(lo,1),harmonic_imag,imag_modes,shifted_real(lo,1))
-        ! The order-zero row of degree zero is real.
-        if (l > 0) call translation_product(int(4*l,int32),int((maxdegree+1)*(maxdegree+2)/2,int32), &
-             imag_weights(lo,1),harmonic_real,real_modes,shifted_imag(lo,1))
-      end do
-#ifdef QUATAPPROX16_LINUX_X86
-      if (use_x86) then
-        call qa16_x86_pack_translation(rows,int(columns,int32),shifted_real,shifted_imag,at(1,1,slots*(chunk_start-1)+1))
-        cycle
-      end if
-#endif
-      do column=1,columns
-        do row=1,ncoeff
-          do c=1,4
-            at(c,row,slots*(chunk_start-1)+column)= &
-                 cmplx(shifted_real(4*(row-1)+c,column),shifted_imag(4*(row-1)+c,column),real64)
+      do pass=1,passes
+        ! Pass p weights displacement degree d by (d+p)!/d!, for p=0,1,2.
+        if (present(modes)) then
+          do degree=0,nterms-first_degree
+            nr=degree*(degree+1)/2+1
+            ni=degree*(degree-1)/2+1
+            if (pass>1) then
+              harmonic_real(nr:nr+degree,:columns)=harmonic_real(nr:nr+degree,:columns)*(degree+pass-1)
+              harmonic_imag(ni:ni+degree-1,:columns)=harmonic_imag(ni:ni+degree-1,:columns)*(degree+pass-1)
+            end if
+            if (degree>=nterms-last_degree) cycle
+            modes(degree**2+1:degree**2+degree+1,chunk_start:chunk_start+columns-1,pass)=harmonic_real(nr:nr+degree,:columns)
+            modes(degree**2+degree+2:(degree+1)**2,chunk_start:chunk_start+columns-1,pass)=harmonic_imag(ni:ni+degree-1,:columns)
+          end do
+        end if
+        dest=offset+(pass-1)*m+slots*(chunk_start-1)
+        shifted_real=0.0_real64
+        shifted_imag=0.0_real64
+        do l=first_degree,last_degree
+          lo=4*l*(l+1)/2+1
+          width=4*(l+1)
+          maxdegree=nterms-l
+          if (l < nterms) call translation_product(int(width,int32),int(maxdegree*(maxdegree+1)/2,int32), &
+               real_weights(lo,1),harmonic_imag,imag_modes,shifted_real(lo,1))
+          ! The order-zero row of degree zero is real.
+          if (l > 0) call translation_product(int(4*l,int32),int((maxdegree+1)*(maxdegree+2)/2,int32), &
+               imag_weights(lo,1),harmonic_real,real_modes,shifted_imag(lo,1))
+        end do
+        do column=1,columns
+          do row=1,ncoeff
+            do c=1,4
+              at(c,row,dest+column)= &
+                   cmplx(shifted_real(4*(row-1)+c,column),shifted_imag(4*(row-1)+c,column),real64)
+            end do
           end do
         end do
       end do
@@ -486,14 +504,6 @@ contains
       real(real64), intent(in) :: weights(rows,*),harmonics(leading,*)
       real(real64), intent(inout) :: shifted(rows,*)
 
-#ifdef QUATAPPROX16_LINUX_X86
-      ! Up to degree nine the small products benefit from the AVX2
-      ! register tile. Use BLAS for longer dot products.
-      if (use_x86 .and. inner <= 55) then
-        call qa16_x86_gemm(width,int(columns,int32),inner,weights,rows,harmonics,leading,shifted,rows)
-        return
-      end if
-#endif
       call dgemm('N','N',width,int(columns,int32),inner,1.0_real64,weights,rows,harmonics,leading,0.0_real64,shifted,rows)
     end subroutine
   end subroutine

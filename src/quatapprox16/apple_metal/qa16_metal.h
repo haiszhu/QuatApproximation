@@ -151,6 +151,13 @@ int qa16_metal_lap3dslpn_fit_r32(const qa16_metal_kernels *kernels, int count, i
 typedef struct qa16_metal_fused_plan qa16_metal_fused_plan;
 int qa16_metal_fused_create(const qa16_metal_kernels *kernels, qa16_metal_fused_plan **plan, int patches, int order,
                             const int *counts);
+/* Optional, borrowed projection for DLPn, as qa16_cuda_fused_bind_cubic's:
+ * slot(edge,pair) int is -1 for a direct edge, otherwise the zero-based
+ * column of weights(3,order,slots), in the precision of the call (two floats
+ * a value in _r64) and in the local patch frame. On such edges DLPn's dot is
+ * F_c with the weights in place of b, already weighted. NULL for both
+ * unbinds. The plan keeps the buffers. */
+int qa16_metal_fused_bind_cubic(qa16_metal_fused_plan *plan, id<MTLBuffer> slot, id<MTLBuffer> weights);
 int qa16_metal_fused_destroy(qa16_metal_fused_plan *plan);
 
 /* The SLP's plan, for the SLP calls only; destroy it with
@@ -190,14 +197,16 @@ int qa16_metal_lap3ddlp_fused_r32(const qa16_metal_fused_plan *plan, id<MTLBuffe
 
 /* SLP plan combines the fitted g and d, a(8,136,2,patches), g first. Its edge
  * outputs include both contributions, before 1/(4 pi alpha). Use the
- * 288-column edge harmonics of the SLP setup. There is no f0. In FP32
- * a(4,136,2,patches) and harmonics(rows,288,patches). */
+ * 288-column edge harmonics of the SLP setup. f0 is the field on 1/R^3 as the
+ * DLP's, or nil. In FP32 a(4,136,2,patches) and harmonics(rows,288,patches). */
 int qa16_metal_lap3dslp_fused_r64(const qa16_metal_fused_plan *plan, id<MTLBuffer> tx, id<MTLBuffer> sxbd,
                                   id<MTLBuffer> dsxbd, id<MTLBuffer> harmonics, id<MTLBuffer> a, id<MTLBuffer> g1,
-                                  id<MTLBuffer> g3, id<MTLBuffer> gas, id<MTLCommandBuffer> commands);
+                                  id<MTLBuffer> g3, id<MTLBuffer> gas, id<MTLBuffer> f0,
+                                  id<MTLCommandBuffer> commands);
 int qa16_metal_lap3dslp_fused_r32(const qa16_metal_fused_plan *plan, id<MTLBuffer> tx, id<MTLBuffer> sxbd,
                                   id<MTLBuffer> dsxbd, id<MTLBuffer> harmonics, id<MTLBuffer> a, id<MTLBuffer> g1,
-                                  id<MTLBuffer> g3, id<MTLBuffer> gas, id<MTLCommandBuffer> commands);
+                                  id<MTLBuffer> g3, id<MTLBuffer> gas, id<MTLBuffer> f0,
+                                  id<MTLCommandBuffer> commands);
 
 /* SLPn uses the DLP setup's harmonics and the fit d, a(8,136,patches), and
  * returns fields(2,4,rows,pairs) and linear(2,4,pairs) in the local patch
@@ -217,7 +226,8 @@ int qa16_metal_lap3dslpn_fused_r32(const qa16_metal_fused_plan *plan, id<MTLBuff
  * tx, sx, ds, h and a. Output F, field(2,3,3*order,pairs), b.F_c,
  * dot(2,3,3*order,pairs), and linear(2,4,0:3,pairs) containing L and gas for
  * each coefficient set: the fit's, then its three target derivatives', all in
- * the local patch frame for the caller to contract. In FP32 field and
+ * the local patch frame for the caller to contract. On an edge with a slot of
+ * qa16_metal_fused_bind_cubic dot takes its weights for b. In FP32 field and
  * dot(3,3*order,pairs) and linear(4,0:3,pairs). The first call on a plan adds
  * a workspace for the edge gradients of a dispatch's patches. */
 int qa16_metal_lap3ddlpn_fused_r64(const qa16_metal_fused_plan *plan, id<MTLBuffer> tx, id<MTLBuffer> sx,

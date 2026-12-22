@@ -229,7 +229,28 @@ void qa16_x86_displacement(int64_t count, const double *tx, double *re, double *
     }
 }
 
-enum { order = 16, expansion = 153, modes = 135, width = 255 };
+/* Keep each recurrence result as four adjacent targets. Pad the final
+ * group with the last live point. Only live lanes reach the Fortran arrays. */
+void qa16_x86_displacement4(int count, const double *tx, double *re, double *im, int pitch, int top)
+{
+    pthread_once(&tables_once, make_tables);
+    for (int j = 0; j < pitch; j += 4) {
+        __m256d x1, x2, x3;
+        load_points(tx,j < count ? j : count-1,count,&x1,&x2,&x3);
+        x1 = negate(x1);
+        x2 = negate(x2);
+        x3 = negate(x3);
+#define EMIT_TARGETS(n, p, h, g) do {                                                       \
+        if ((n) < NTERMS) _mm256_storeu_pd(re + j + pitch*((n)*((n)+1)/2+(p)), (h).re);   \
+        if ((p) > 0) _mm256_storeu_pd(im + j + pitch*((n)*((n)-1)/2+(p)-1), (h).im);       \
+    } while (0)
+        HARMONIC_RECURRENCE(x1, x2, x3, top, 0, EMIT_TARGETS);
+#undef EMIT_TARGETS
+    }
+}
+
+
+enum { order = NTERMS, max_modes = order*(order+1)/2-1 };
 
 static inline void add_scaled(__m256d *sum, __m256d value, __m256d scale)
 {
@@ -240,13 +261,16 @@ static inline void add_scaled(__m256d *sum, __m256d value, __m256d scale)
 // the first field of i*q=(-b,a,-d,c). Its dz, vy and vz coefficients
 // are -b, -c and -d. Keep the same +/- order reduction in all lanes.
 static inline __attribute__((always_inline)) void
-harmonic_pack(int64_t m, int fields, const double complex *at, const double *dz, const double *up, const double *down,
+harmonic_pack(int64_t m, int fields, int top, const double complex *at, const double *dz, const double *up, const double *down,
               const int32_t *real_index, const int32_t *imag_index, double *coefficients)
 {
+    const int expansion = (top+1)*(top+2)/2, modes = top*(top+1)/2-1, width = top*top-1;
     const __m256d zero = _mm256_setzero_pd();
     for (int64_t j = 0; j < m; ++j) {
-        __m256d real_part[modes] = {0}, imag_part[modes] = {0};
-        for (int l = 2; l <= order; ++l) {
+        __m256d real_part[max_modes], imag_part[max_modes];
+        memset(real_part, 0, modes*sizeof(*real_part));
+        memset(imag_part, 0, modes*sizeof(*imag_part));
+        for (int l = 2; l <= top; ++l) {
             for (int p = 0; p <= l; ++p) {
                 int degree = l*(l+1)/2;
                 int source = degree + l - p;
@@ -302,9 +326,88 @@ harmonic_pack(int64_t m, int fields, const double complex *at, const double *dz,
     }
 }
 
-void qa16_x86_harmonic_pack(int64_t m, int32_t fields, const double complex *at, const double *dz, const double *up,
+void qa16_x86_harmonic_pack(int64_t m, int32_t fields, int32_t top, const double complex *at, const double *dz, const double *up,
                             const double *down, const int32_t *real_index, const int32_t *imag_index, double *coefficients)
 {
-    if (fields == 4) harmonic_pack(m, 4, at, dz, up, down, real_index, imag_index, coefficients);
-    else harmonic_pack(m, 3, at, dz, up, down, real_index, imag_index, coefficients);
+    if (fields == 4) harmonic_pack(m, 4, top, at, dz, up, down, real_index, imag_index, coefficients);
+    else harmonic_pack(m, 3, top, at, dz, up, down, real_index, imag_index, coefficients);
+}
+
+/* Evaluate either three edge traces or their nine VR derivatives, four points per vector. */
+__attribute__((target("avx2,fma"),always_inline))
+static inline void trace_values(int64_t count, const double *x, int degree, int width,
+                                const double coef[][2][width], double *out)
+{
+    for (int64_t i = 0; i < count; i += 4) {
+        __m256d x1, x2, x3, sum[9] = {0};
+        load_points(x,i,count,&x1,&x2,&x3);
+#define EMIT_TRACE(n,p,h,g) do {                                                          \
+        const int row = (n)*((n)+1)/2+(p);                                                \
+        for (int j = 0; j < width; ++j) {                                                 \
+            sum[j] = _mm256_fmadd_pd((h).re,_mm256_set1_pd(coef[row][0][j]),sum[j]);      \
+            if (p) sum[j] = _mm256_fmadd_pd((h).im,_mm256_set1_pd(coef[row][1][j]),sum[j]); \
+        }                                                                                 \
+    } while (0)
+        HARMONIC_RECURRENCE(x1,x2,x3,degree,0,EMIT_TRACE);
+#undef EMIT_TRACE
+        const __m256i mask = _mm256_setr_epi64x(-1,-(i+1<count),-(i+2<count),-(i+3<count));
+        for (int j = 0; j < width; ++j) _mm256_maskstore_pd(out+j*count+i,mask,sum[j]);
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void qa16_x86_fit_trace3(int64_t m, const double *x, const double *a, double *grad, double *values)
+{
+    double f[NSOURCE][2][3] = {0}, g[NSOURCE-NTERMS][2][9] = {0};
+    pthread_once(&tables_once,make_tables);
+    /* Lower the three quaternion fits to scalar fields, then differentiate
+     * those fields. The polar axis is x and the orders are nonnegative. */
+    for (int n = 1; n <= NTERMS; ++n) {
+        for (int p = 1; p <= n; ++p) {
+            const int k = n*(n-1)/2+p-1;
+            const double axial = sqrt((n-p)*(n+p)), up = 0.5*sqrt((n-p)*(n-p-1));
+            const double down = 0.5*sqrt((n+p)*(n+p-1));
+            for (int j = 0; j < 3; ++j) {
+                const double *q = a+4*(j*NSOURCE+k);
+                if (p < n) f[k+1][1][j] -= axial*q[1];
+                if (p+1 < n) {
+                    f[k+2][1][j] -= up*q[2];
+                    f[k+2][0][j] += up*q[3];
+                }
+                if (p > 1) f[k][1][j] += down*q[2];
+                f[k][0][j] += down*q[3];
+            }
+        }
+    }
+    for (int n = 1; n < NTERMS; ++n) {
+        for (int p = 0; p <= n; ++p) {
+            const int k = n*(n-1)/2+p;
+            const double axial = sqrt((n-p)*(n+p)), up = (p ? 0.5 : 1)*sqrt((n-p)*(n-p-1));
+            const double down = 0.5*sqrt((n+p)*(n+p-1));
+            for (int j = 0; j < 3; ++j) {
+                const double u = f[k+n][0][j], v = f[k+n][1][j];
+                const int r = 3*j;
+                if (p < n) {
+                    g[k][0][r] += axial*u;
+                    if (p) g[k][1][r] += axial*v;
+                }
+                if (p+1 < n) {
+                    g[k+1][0][r+1] += up*u;
+                    g[k+1][1][r+1] += up*v;
+                    g[k+1][0][r+2] -= up*v;
+                    g[k+1][1][r+2] += up*u;
+                }
+                if (p) {
+                    g[k-1][0][r+1] -= down*u;
+                    g[k-1][0][r+2] -= down*v;
+                    if (p > 1) {
+                        g[k-1][1][r+1] -= down*v;
+                        g[k-1][1][r+2] += down*u;
+                    }
+                }
+            }
+        }
+    }
+    trace_values(NSOURCE,x,NTERMS-2,9,g,grad);
+    trace_values(m-NSOURCE,x+3*NSOURCE,NTERMS-1,3,f,values);
 }

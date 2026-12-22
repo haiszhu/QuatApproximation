@@ -5,9 +5,7 @@ module quaternion_gmres_mod
   implicit none
   private
   public :: quaternion_gmres_quadratic
-#ifdef QUATAPPROX16_APPLE_ARM64
   public :: quaternion_gmres_quadratic_slpn
-#endif
   integer, parameter :: n=136
 
   interface
@@ -29,7 +27,6 @@ module quaternion_gmres_mod
       real(dp), intent(out) :: a(4,n),relres
       integer(ci), intent(out) :: niter,info
     end subroutine
-#ifdef QUATAPPROX16_APPLE_ARM64
 
     ! SLPn fits one quaternion per node, [0, sigma * local normal].
     ! The stopping criterion uses the norm of the entire right-hand side.
@@ -42,6 +39,5 @@ module quaternion_gmres_mod
       real(dp), intent(out) :: a(4,n),relres
       integer(ci), intent(out) :: niter,info
     end subroutine
-#endif
   end interface
 end module

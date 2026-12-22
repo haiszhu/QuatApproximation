@@ -1,14 +1,5 @@
 #include "qa16_x86.h"
 #include <immintrin.h>
-#include <stdlib.h>
-#include <string.h>
-
-int qa16_x86_available(void)
-{
-    const char *backend = getenv("LP16_LAPLACE_BACKEND");
-    return backend && strcmp(backend, "avx2") == 0 &&
-           __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-}
 
 /* Column-major C=A*B for the short products in local expansion translation.
  * Their row counts are multiples of four and beta is zero. Larger products

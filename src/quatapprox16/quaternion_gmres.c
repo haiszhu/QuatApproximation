@@ -6,6 +6,11 @@
 #include <arm_neon.h>
 #include "apple_arm64/qa16_arm.h"
 typedef float64x2_t v2;
+#elif defined(__linux__) && defined(__x86_64__)
+#define QUATAPPROX16_LINUX_X86 1
+#include <immintrin.h>
+#pragma GCC target("avx2,fma")
+typedef __m256d v4;
 #endif
 
 enum { p=16, n=136, m=544, restart=40, tile=8, nt=n/tile, lanes=tile/2 };
@@ -51,6 +56,28 @@ static inline void multiply4(const double mat[n][n],const vec f,vec out){
         }
         for(int h=0;h<4;h++) for(int k=0;k<lanes;k++)vst1q_f64(out[h]+tile*t+2*k,a[h][k]);
     }
+#elif defined(QUATAPPROX16_LINUX_X86)
+    /* Twelve rows by four components fill twelve YMM accumulators.
+     * The last four rows of the 136-node rule fit one vector each. */
+    for(int i=0;i+12<=n;i+=12){
+        v4 sum[4][3]={0};
+        for(int j=0;j<n;j++){
+            v4 u[3];
+            for(int k=0;k<3;k++)u[k]=_mm256_loadu_pd(mat[j]+i+4*k);
+            for(int h=0;h<4;h++){
+                v4 b=_mm256_set1_pd(f[h][j]);
+                for(int k=0;k<3;k++)sum[h][k]=_mm256_fmadd_pd(u[k],b,sum[h][k]);
+            }
+        }
+        for(int h=0;h<4;h++)
+            for(int k=0;k<3;k++)_mm256_storeu_pd(out[h]+i+4*k,sum[h][k]);
+    }
+    v4 tail[4]={0};
+    for(int j=0;j<n;j++){
+        v4 u=_mm256_loadu_pd(mat[j]+n-4);
+        for(int h=0;h<4;h++)tail[h]=_mm256_fmadd_pd(u,_mm256_set1_pd(f[h][j]),tail[h]);
+    }
+    for(int h=0;h<4;h++)_mm256_storeu_pd(out[h]+n-4,tail[h]);
 #else
     memset(out,0,sizeof(vec));
     for(int j=0;j<n;j++)
@@ -100,7 +127,10 @@ static void apply(const vec f,vec out,const coeff R,const double ref[n][n],
     }
 }
 
-#ifdef QUATAPPROX16_APPLE_ARM64
+#if defined(QUATAPPROX16_APPLE_ARM64) || defined(QUATAPPROX16_LINUX_X86)
+#ifdef QUATAPPROX16_LINUX_X86
+_Alignas(64)
+#endif
 static _Thread_local double xyzt[nt][n][3][tile];
 static void pack(const double md[m][m]){
     for(int j=0;j<n;j++)
@@ -108,7 +138,9 @@ static void pack(const double md[m][m]){
             for(int k=0;k<3;k++)
                 memcpy(xyzt[t][j][k],md[j]+(k+1)*n+t*tile,tile*sizeof(double));
 }
+#endif
 
+#ifdef QUATAPPROX16_APPLE_ARM64
 /* f-Q*a, one tile of nodes and all four components in registers.
    A null density gives -Q*a. */
 static void residual(const double *f,const vec a, vec r){
@@ -153,7 +185,7 @@ static inline void compensated(v2 *h,v2 *lo,v2 M,double x){
 
 /* Recompute f-MD*x with product and summation error compensation. */
 static void audit(const double md[m][m],const double *f,int components,const vec x,vec r){
-#ifdef QUATAPPROX16_APPLE_ARM64
+#if defined(QUATAPPROX16_APPLE_ARM64) || defined(QUATAPPROX16_LINUX_X86)
     /* The VR16 harmonic-gradient matrix represents a pure quaternion.
      * Each row lists signed, one-based indices of the three blocks in
      * xyzt. Visit column blocks and then columns in the original order.
@@ -162,6 +194,8 @@ static void audit(const double md[m][m],const double *f,int components,const vec
     static const int element[4][4]={
         { 0,-1,-2,-3}, { 1, 0,-3, 2}, { 2, 3, 0,-1}, { 3,-2, 1, 0}
     };
+#endif
+#ifdef QUATAPPROX16_APPLE_ARM64
     for(int t=0;t<nt;t++) for(int row=0;row<4;row++){
         v2 h[lanes]={0},lo[lanes]={0};
         if(row<components)
@@ -178,6 +212,29 @@ static void audit(const double md[m][m],const double *f,int components,const vec
             }
         }
         for(int k=0;k<lanes;k++)vst1q_f64(r[row]+tile*t+2*k,h[k]+lo[k]);
+    }
+#elif defined(QUATAPPROX16_LINUX_X86)
+    /* Preserve column order and both rounding corrections in each lane. */
+    for(int t=0;t<nt;t++) for(int row=0;row<4;row++){
+        v4 hi[2]={0},lo[2]={0};
+        if(row<components)
+            for(int k=0;k<2;k++)hi[k]=_mm256_loadu_pd(f+row*n+t*tile+4*k);
+        for(int col=0;col<4;col++){
+            int idx=element[row][col];
+            if(!idx)continue;
+            int block=idx<0?-idx-1:idx-1;
+            for(int j=0;j<n;j++){
+                v4 b=_mm256_set1_pd(idx<0?x[col][j]:-x[col][j]);
+                for(int k=0;k<2;k++){
+                    v4 a=_mm256_loadu_pd(xyzt[t][j][block]+4*k);
+                    v4 term=a*b,sum=hi[k]+term,part=sum-hi[k];
+                    v4 err=(hi[k]-(sum-part))+(term-part);
+                    lo[k]+=err+_mm256_fmsub_pd(a,b,term);
+                    hi[k]=sum;
+                }
+            }
+        }
+        for(int k=0;k<2;k++)_mm256_storeu_pd(r[row]+t*tile+4*k,hi[k]+lo[k]);
     }
 #else
     for(int i=0;i<m;i++){
@@ -198,6 +255,32 @@ static inline void product(const double md[m][m],const vec x,vec out){
     (void)md;
     residual(NULL,x,out);
     for(int h=0;h<4;h++)for(int i=0;i<n;i++)out[h][i]=-out[h][i];
+#elif defined(QUATAPPROX16_LINUX_X86)
+    /* Form Q*x from the three gradient blocks, eight nodes per tile. */
+    (void)md;
+    for(int t=0;t<nt;t++){
+        v4 w[2]={0},a[2]={0},b[2]={0},c[2]={0};
+        for(int j=0;j<n;j++){
+            v4 q0=_mm256_set1_pd(x[0][j]),q1=_mm256_set1_pd(x[1][j]);
+            v4 q2=_mm256_set1_pd(x[2][j]),q3=_mm256_set1_pd(x[3][j]);
+            for(int k=0;k<2;k++){
+                v4 u=_mm256_loadu_pd(xyzt[t][j][0]+4*k);
+                v4 v=_mm256_loadu_pd(xyzt[t][j][1]+4*k);
+                v4 s=_mm256_loadu_pd(xyzt[t][j][2]+4*k);
+                w[k]=_mm256_fnmadd_pd(u,q1,w[k]); a[k]=_mm256_fmadd_pd(u,q0,a[k]);
+                b[k]=_mm256_fnmadd_pd(u,q3,b[k]); c[k]=_mm256_fmadd_pd(u,q2,c[k]);
+                w[k]=_mm256_fnmadd_pd(v,q2,w[k]); a[k]=_mm256_fmadd_pd(v,q3,a[k]);
+                b[k]=_mm256_fmadd_pd(v,q0,b[k]); c[k]=_mm256_fnmadd_pd(v,q1,c[k]);
+                w[k]=_mm256_fnmadd_pd(s,q3,w[k]); a[k]=_mm256_fnmadd_pd(s,q2,a[k]);
+                b[k]=_mm256_fmadd_pd(s,q1,b[k]); c[k]=_mm256_fmadd_pd(s,q0,c[k]);
+            }
+        }
+        for(int k=0;k<2;k++){
+            int i=t*tile+4*k;
+            _mm256_storeu_pd(out[0]+i,w[k]); _mm256_storeu_pd(out[1]+i,a[k]);
+            _mm256_storeu_pd(out[2]+i,b[k]); _mm256_storeu_pd(out[3]+i,c[k]);
+        }
+    }
 #else
     memset(out,0,sizeof(vec));
     for(int j=0;j<m;j++)
@@ -218,6 +301,15 @@ static inline double dot(const double *x,const double *y,int count){
     }
     for(;i+2<=count;i+=2)a=vfmaq_f64(a,vld1q_f64(x+i),vld1q_f64(y+i));
     return vaddvq_f64(a+b+c+d);
+#elif defined(QUATAPPROX16_LINUX_X86)
+    /* Both possible lengths, n and 4*n, are multiples of eight. */
+    v4 a={0},b={0};
+    for(int i=0;i<count;i+=8){
+        a=_mm256_fmadd_pd(_mm256_loadu_pd(x+i),_mm256_loadu_pd(y+i),a);
+        b=_mm256_fmadd_pd(_mm256_loadu_pd(x+i+4),_mm256_loadu_pd(y+i+4),b);
+    }
+    v4 s=a+b;
+    return (s[0]+s[2])+(s[1]+s[3]);
 #else
     double sum=0.;
     for(int i=0;i<count;i++)sum+=x[i]*y[i];
@@ -262,7 +354,7 @@ static inline void solve_quadratic(const double md[m][m],const double *f,int com
         *info=0; *relres=0.; return;
     }
     transform(ai[0][0],ai[1][0],ai[1][1],R);
-#ifdef QUATAPPROX16_APPLE_ARM64
+#if defined(QUATAPPROX16_APPLE_ARM64) || defined(QUATAPPROX16_LINUX_X86)
     pack(md);
 #endif
     /* Remove the constant at the first node, then restore its exact
@@ -346,11 +438,9 @@ void qa16_quaternion_gmres_quadratic(const double md[m][m],const double *f,doubl
     solve_quadratic(md,f,1,out,ref,dxi,deta,ai,delta,omega,ncorr,tol,maxiter,niter,relres,info);
 }
 
-#ifdef QUATAPPROX16_APPLE_ARM64
 void qa16_quaternion_gmres_quadratic_slpn(const double md[m][m],const double *f,double out[n][4],
         const double ref[n][n],const double dxi[n][n],const double deta[n][n],
         const double ai[2][2],const double delta[n][3],const double *omega,const int *ncorr,
         const double *tol,const int *maxiter,int *niter,double *relres,int *info){
     solve_quadratic(md,f,4,out,ref,dxi,deta,ai,delta,omega,ncorr,tol,maxiter,niter,relres,info);
 }
-#endif

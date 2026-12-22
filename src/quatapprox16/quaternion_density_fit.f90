@@ -5,9 +5,8 @@ module quaternion_density_fit_mod
   use quaternion_lu_mod, only: quaternion_factor, quaternion_solve_adjoint, quaternion_solve
 #ifdef QUATAPPROX16_APPLE_ARM64
   use qa16_arm_mod, only: qa16_arm_compensated_residual, qa16_arm_build_matrix
-#endif
-#ifdef QUATAPPROX16_LINUX_X86
-  use qa16_x86_mod, only: qa16_x86_available, qa16_x86_build_matrix, qa16_x86_compensated_residual
+#elif defined(QUATAPPROX16_LINUX_X86)
+  use qa16_x86_mod, only: qa16_x86_build_matrix, qa16_x86_compensated_residual
 #endif
   implicit none
   private
@@ -45,12 +44,9 @@ contains
     ! The same recurrence for the positive-order gradients only, written in place.
     call qa16_arm_build_matrix(sx,md)
     return
-#endif
-#ifdef QUATAPPROX16_LINUX_X86
-    if (qa16_x86_available() /= 0) then
-      call qa16_x86_build_matrix(sx,md)
-      return
-    end if
+#elif defined(QUATAPPROX16_LINUX_X86)
+    call qa16_x86_build_matrix(sx,md)
+    return
 #endif
     call build_matrix_points(int(nsource,int64),sx,md)
   end subroutine
@@ -143,13 +139,11 @@ contains
     ! The same operations row by row on NEON; returns high+low in high.
     call qa16_arm_compensated_residual(int(nfit,int64),int(nsource,int64),md,x,high)
     low=0.0_real64
+#elif defined(QUATAPPROX16_LINUX_X86)
+    call qa16_x86_compensated_residual(int(nfit,int64),md,x,high)
+    low=0.0_real64
 #else
     low=0.0_real64
-#ifdef QUATAPPROX16_LINUX_X86
-    if (qa16_x86_available() /= 0) then
-      call qa16_x86_compensated_residual(int(nfit,int64),md,x,high)
-    else
-#endif
     do j=1,nfit
       do i=1,nfit
         product=-md(i,j)*x(j)
@@ -160,9 +154,6 @@ contains
         high(i)=next
       end do
     end do
-#ifdef QUATAPPROX16_LINUX_X86
-    end if
-#endif
 #endif
     rhs=reshape(high+low,[nsource,4])
     call quaternion_solve_adjoint(nsource,factor,factor_pivots,rhs)

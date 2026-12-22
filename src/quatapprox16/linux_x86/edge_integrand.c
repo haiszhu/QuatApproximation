@@ -97,10 +97,11 @@ static inline xyz project_tangent(xyz r, xyz t)
 
 /* For SLPn (sets == 4 without g5), field is the four independent columns
  * per target in f0(nbd,4,count) order. All other paths have one block of
- * sets*count columns per Cartesian component. DLPn also returns g5 and f0. */
+ * sets*count columns per Cartesian component. DLPn also returns g5 and
+ * optional f0. Its optional uv stores the high-degree J.r and J.t columns. */
 void qa16_x86_edge_fields(int64_t count, int64_t nbd, int64_t sets, const double *tx, const double *sxbd,
                          const double *dsxbd, const double *field, const double *linear, double *g1, double *g3,
-                         const double *phi, const double *constant, double *g5, double *f0)
+                         const double *phi, const double *constant, double *g5, double *f0, const double *uv)
 {
     const int64_t stride = nbd*sets*count;
     const int output_sets = g5 ? 3 : (int)sets;
@@ -133,7 +134,14 @@ void qa16_x86_edge_fields(int64_t count, int64_t nbd, int64_t sets, const double
                 for (int c = 0; c < 3; ++c) {
                     const xyz df = load_field(fbase+(c+1)*nbd, stride, lanes, mask);
                     const int64_t dst = out+c*nbd;
-                    vec third = _mm256_add_pd(dot(b, df), _mm256_mul_pd(r.c[c], tl));
+                    vec third = dot(b, df);
+                    if (uv) {
+                        const double *u = uv+(2*c*count+j)*nbd+i, *v = u+count*nbd;
+                        const vec jr = lanes == 4 ? _mm256_loadu_pd(u) : _mm256_maskload_pd(u,mask);
+                        const vec jt = lanes == 4 ? _mm256_loadu_pd(v) : _mm256_maskload_pd(v,mask);
+                        third += rt*jr-dot(r,r)*jt;
+                    }
+                    third = _mm256_add_pd(third, _mm256_mul_pd(r.c[c], tl));
                     third = _mm256_sub_pd(third, _mm256_mul_pd(f.c[c], rt));
                     third = _mm256_sub_pd(third, _mm256_mul_pd(t.c[c], rf));
                     third = _mm256_add_pd(third, _mm256_mul_pd(_mm256_add_pd(r.c[c], r.c[c]), tf));
@@ -142,7 +150,7 @@ void qa16_x86_edge_fields(int64_t count, int64_t nbd, int64_t sets, const double
                     store(g1+dst, lanes, mask, _mm256_mul_pd(rinv, dot(t, broadcast(lin+3*(c+1)))));
                     store(g3+dst, lanes, mask, _mm256_mul_pd(rinv3, third));
                     store(g5+dst, lanes, mask, fifth);
-                    store(f0+dst, lanes, mask, f.c[c]);
+                    if (f0) store(f0+dst, lanes, mask, f.c[c]);
                 }
             } else if (sets == 4) {
                 // Form the four left products in registers from a,b,c,d.

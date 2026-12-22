@@ -3,10 +3,9 @@ module quaternion_lu_mod
 #ifdef QUATAPPROX16_APPLE_ARM64
   use qa16_arm_mod, only: qa16_arm_sme_available, qa16_arm_quaternion_factor, qa16_arm_quaternion_solve_adjoint, &
        qa16_arm_quaternion_solve, qa16_arm_quaternion_leaf, qa16_arm_pack_pair
-#endif
-#ifdef QUATAPPROX16_LINUX_X86
+#elif defined(QUATAPPROX16_LINUX_X86)
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-  use qa16_x86_mod, only: qa16_x86_panel, qa16_x86_available, &
+  use qa16_x86_mod, only: qa16_x86_panel, &
        qa16_x86_adjoint_update, qa16_x86_schur_update, qa16_x86_quaternion_solve
 #endif
   implicit none
@@ -62,10 +61,9 @@ contains
     integer :: k, pivot, i, j, component, first, last, width, trailing, step, left, right, h
 
 #ifdef QUATAPPROX16_LINUX_X86
-    logical :: use_x86
+    logical :: finite_lu
 
-    use_x86=qa16_x86_available() /= 0
-    if (use_x86) use_x86=all(ieee_is_finite(lu))
+    finite_lu=all(ieee_is_finite(lu))
 #endif
     info=0
     step=default_block_size
@@ -85,7 +83,7 @@ contains
       last=min(first+step-1,n)
       width=last-first+1
 #ifdef QUATAPPROX16_LINUX_X86
-      if (use_x86) then
+      if (finite_lu) then
         info=qa16_x86_panel(n,first-1,last,lu,pivots,scores)
         if (info/=0) return
         if (last<n) call qa16_x86_schur_update(n,first-1,last,lu)
@@ -159,30 +157,20 @@ contains
     real(real64), intent(inout) :: rhs(n,4)
     real(real64) :: value(4), swap(4), scaled_pivot(4)
     integer :: i, j, pivot_exponent, value_exponent
-#ifdef QUATAPPROX16_LINUX_X86
-    logical :: use_x86
-#endif
 
 #ifdef QUATAPPROX16_APPLE_ARM64
     call qa16_arm_quaternion_solve_adjoint(n,lu,pivots,rhs)
     return
 #endif
-#ifdef QUATAPPROX16_LINUX_X86
-    use_x86=qa16_x86_available() /= 0
-#endif
     ! P*A=L*U implies A^H=U^H*L^H*P. Solve the two adjoint triangular systems.
     do i=1,n
       value=rhs(i,:)
 #ifdef QUATAPPROX16_LINUX_X86
-      if (use_x86) then
-        call qa16_x86_adjoint_update(n,0_int32,i-1,lu(1,i,1),rhs,value)
-      else
-#endif
+      call qa16_x86_adjoint_update(n,0_int32,i-1,lu(1,i,1),rhs,value)
+#else
       do j=1,i-1
         value=value-multiply(conjugate(lu(j,i,:)),rhs(j,:))
       end do
-#ifdef QUATAPPROX16_LINUX_X86
-      end if
 #endif
       ! Power-of-two scaling avoids overflowing an intermediate reciprocal or RHS quotient.
       pivot_exponent=exponent(maxval(abs(lu(i,i,:))))
@@ -195,15 +183,11 @@ contains
     do i=n,1,-1
       value=rhs(i,:)
 #ifdef QUATAPPROX16_LINUX_X86
-      if (use_x86) then
-        call qa16_x86_adjoint_update(n,i,n-i,lu(1,i,1),rhs,value)
-      else
-#endif
+      call qa16_x86_adjoint_update(n,i,n-i,lu(1,i,1),rhs,value)
+#else
       do j=i+1,n
         value=value-multiply(conjugate(lu(j,i,:)),rhs(j,:))
       end do
-#ifdef QUATAPPROX16_LINUX_X86
-      end if
 #endif
       rhs(i,:)=value
     end do
@@ -243,9 +227,8 @@ contains
       return
     end if
     if (n<=0 .or. nrhs<=0) return
-#endif
-#ifdef QUATAPPROX16_LINUX_X86
-    if (nrhs >= 4 .and. qa16_x86_available() /= 0) then
+#elif defined(QUATAPPROX16_LINUX_X86)
+    if (nrhs >= 4) then
       allocate(inverse(n,4))
       do i=1,n
         pivot_exponent=exponent(maxval(abs(lu(i,i,:))))

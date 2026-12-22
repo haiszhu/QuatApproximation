@@ -75,6 +75,7 @@ enum { vr = 136 };
     // first DLPn call on, and combine the four contracted fits and their
     // rows, from the first combined call on.
     id<MTLBuffer> offsets, work, gradient, combine;
+    id<MTLBuffer> slot, cubic; // DLPn's projection on the swapped edges, borrowed
 }
 @end
 
@@ -843,6 +844,16 @@ int qa16_metal_slpn_fused_create(const qa16_metal_kernels *kernels, qa16_metal_f
     return create_fused(kernels, plan, patches, order, counts, 2);
 }
 
+int qa16_metal_fused_bind_cubic(qa16_metal_fused_plan *plan, id<MTLBuffer> slot, id<MTLBuffer> weights)
+{
+    if (!plan || !slot != !weights) return 1;
+    QA16MetalFusedPlan *p = (__bridge QA16MetalFusedPlan *)(void *)plan;
+    if (p->layer) return 1;
+    p->slot = slot;
+    p->cubic = weights;
+    return 0;
+}
+
 int qa16_metal_fused_destroy(qa16_metal_fused_plan *plan)
 {
     if (plan) (void)(__bridge_transfer QA16MetalFusedPlan *)(void *)plan;
@@ -879,8 +890,8 @@ static int launch_fused(const qa16_metal_fused_plan *plan, int floats, int slp, 
                                dsxbd, harmonics, a, p->work, g1, g3, gas};
     for (int i = 0; i < 14; ++i)
         if (buffers[i]) [pass setBuffer:buffers[i] offset:0 atIndex:i];
-    // Without f0 the DLP kernel leaves its last buffer alone.
-    if (!slp) [pass setBuffer:f0 ? f0 : gas offset:0 atIndex:15];
+    // Without f0 the DLP and SLP kernels leave their last buffer alone.
+    if (slp != 2) [pass setBuffer:f0 ? f0 : gas offset:0 atIndex:15];
     // Each dispatch reuses the workspace; the dispatches of a pass run in order.
     for (int first = 0; first < p->patches; first += layout[2]) {
         const int call[] = {first, rows, k->stride[slp], f0 != nil};
@@ -909,7 +920,8 @@ static int launch_dlpn(const qa16_metal_fused_plan *plan, int floats, id<MTLBuff
     if (!commands || tx.length < pairs * 3 * real || sx.length < patches * 3 * rows * real ||
         ds.length < patches * 3 * rows * real || h.length < patches * 256 * rows * real ||
         a.length < patches * 4 * vr * real || field.length < pairs * 3 * rows * real ||
-        dot.length < pairs * 3 * rows * real || linear.length < pairs * 16 * real)
+        dot.length < pairs * 3 * rows * real || linear.length < pairs * 16 * real ||
+        (p->slot && p->slot.length < pairs * 3 * sizeof(int)))
         return 1;
     QA16MetalKernels *k = p->kernels;
     if (!p->gradient) {
@@ -928,8 +940,11 @@ static int launch_dlpn(const qa16_metal_fused_plan *plan, int floats, id<MTLBuff
     for (int i = 0; i < 14; ++i) [pass setBuffer:buffers[i] offset:0 atIndex:i];
     [pass setBuffer:k->gradients offset:0 atIndex:15];
     [pass setBuffer:p->gradient offset:0 atIndex:16];
+    // Without a projection the kernel reads neither of these.
+    [pass setBuffer:p->slot ? p->slot : p->offsets offset:0 atIndex:17];
+    [pass setBuffer:p->slot ? p->cubic : p->offsets offset:0 atIndex:18];
     for (int first = 0; first < p->patches; first += layout[2]) {
-        const int call[] = {first, rows, k->stride[0], 0};
+        const int call[] = {first, rows, k->stride[0], p->slot != nil};
         const int count = p->patches - first < layout[2] ? p->patches - first : layout[2];
         [pass setBytes:call length:sizeof call atIndex:14];
         [pass dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(layout[0], 1, 1)];
@@ -1053,9 +1068,10 @@ int qa16_metal_lap3ddlp_fused_r64(const qa16_metal_fused_plan *plan, id<MTLBuffe
 
 int qa16_metal_lap3dslp_fused_r64(const qa16_metal_fused_plan *plan, id<MTLBuffer> tx, id<MTLBuffer> sxbd,
                                   id<MTLBuffer> dsxbd, id<MTLBuffer> harmonics, id<MTLBuffer> a, id<MTLBuffer> g1,
-                                  id<MTLBuffer> g3, id<MTLBuffer> gas, id<MTLCommandBuffer> commands)
+                                  id<MTLBuffer> g3, id<MTLBuffer> gas, id<MTLBuffer> f0,
+                                  id<MTLCommandBuffer> commands)
 {
-    return launch_fused(plan, 2, 1, tx, sxbd, dsxbd, harmonics, a, g1, g3, gas, nil, commands);
+    return launch_fused(plan, 2, 1, tx, sxbd, dsxbd, harmonics, a, g1, g3, gas, f0, commands);
 }
 
 int qa16_metal_lap3ddlp_fused_r32(const qa16_metal_fused_plan *plan, id<MTLBuffer> tx, id<MTLBuffer> sxbd,
@@ -1068,7 +1084,8 @@ int qa16_metal_lap3ddlp_fused_r32(const qa16_metal_fused_plan *plan, id<MTLBuffe
 
 int qa16_metal_lap3dslp_fused_r32(const qa16_metal_fused_plan *plan, id<MTLBuffer> tx, id<MTLBuffer> sxbd,
                                   id<MTLBuffer> dsxbd, id<MTLBuffer> harmonics, id<MTLBuffer> a, id<MTLBuffer> g1,
-                                  id<MTLBuffer> g3, id<MTLBuffer> gas, id<MTLCommandBuffer> commands)
+                                  id<MTLBuffer> g3, id<MTLBuffer> gas, id<MTLBuffer> f0,
+                                  id<MTLCommandBuffer> commands)
 {
-    return launch_fused(plan, 1, 1, tx, sxbd, dsxbd, harmonics, a, g1, g3, gas, nil, commands);
+    return launch_fused(plan, 1, 1, tx, sxbd, dsxbd, harmonics, a, g1, g3, gas, f0, commands);
 }

@@ -125,14 +125,15 @@ static inline void gradients(const device Weight *terms, const device float *h, 
 // the SLP's first and second, 3 SLPn's, 4 and 5 DLPn's two passes. w is the patch's contracted fit, B
 // the rows of a pass, packed the patch's edge harmonics and H the
 // displacement harmonics of a pass. The first SLP field leaves the tangent
-// numerator in g1 and the second completes it; f0, with keep, is the DLP's.
-// SLPn takes no edge geometry: g1 is its fields(4,rows,pairs) and gas its
+// numerator in g1 and the second completes it; f0, with keep, is the field on
+// 1/R^3 of the DLP and of the first SLP field. SLPn takes no edge geometry: g1 is its fields(4,rows,pairs) and gas its
 // linear(4,pairs).
 // DLPn's first pass leaves the field in g1(3,rows,pairs) and the four
 // degree-one values in gas(4,0:3,pairs). Its second, with the displacement
 // harmonics weighted, has the DLP's rows b' again: g3(3,rows,pairs) is the sum
 // over the edge harmonics of (b.b'_e) G_e, b the DLP's vector of the node and
-// G the patch's gradients, and the rest of gas is linear_gradient's.
+// G the patch's gradients, and the rest of gas is linear_gradient's. On an edge
+// with a slot b is that slot's row of cubic(3,order,slots).
 // The inner loops read four floats at a time, as the CUDA float path does:
 // the translation four targets of a mode, the projection four modes of a
 // node and of a target's rows. Each sum keeps its order.
@@ -142,7 +143,8 @@ static inline void project_targets(const device Group *table, const device float
                                    const device packed_float4 *G, const device float *tx,
                                    const device float *pos, const device float *tangent, device float *g1,
                                    device float *g3, device float *gas, device float *f0, bool keep, int rows,
-                                   int start, int end, threadgroup float *H, int i)
+                                   int start, int end, threadgroup float *H, int i,
+                                   const device int *slot = nullptr, const device float *cubic = nullptr)
 {
     const bool primary = field == 1;
     // The degrees and the lanes of a displacement, the rows of the
@@ -192,6 +194,8 @@ static inline void project_targets(const device Group *table, const device float
                                 yz = x.y * x.z;
                     g[m] = float3((xy * d.y + xz * d.z) - (yy + zz) * d.x, (xy * d.x + yz * d.z) - (xx + zz) * d.y,
                                   (xz * d.x + yz * d.y) - (xx + yy) * d.z);
+                    const int id = slot ? slot[3 * t + m] : -1;
+                    if (id >= 0) g[m] = load3(cubic + 3 * (uint(id) * uint(order) + uint(lane)));
                 }
                 // Contract b with each mode's three rows first, then with the
                 // mode's gradient. The rows past mode 254 and the gradients
@@ -339,8 +343,8 @@ kernel void fused(const device Group *table [[buffer(0)]], const device int *ran
 
 // The SLP's two fields, each at all targets of the patch. h is (rows,288) and
 // a (4,136,2), g first, per patch; g1, g3 and gas take both fields'
-// contributions. work holds call.stride + TILE*896 + 288*rows floats per
-// threadgroup.
+// contributions and so does f0(rows,3,pairs), with call.field, the field on
+// 1/R^3. work holds call.stride + TILE*896 + 288*rows floats per threadgroup.
 kernel void fused_slp(const device Group *table [[buffer(0)]], const device int *ranges [[buffer(1)]],
                       const device Weight *weights [[buffer(2)]], const device float4 *rec [[buffer(3)]],
                       const device int *offsets [[buffer(4)]], const device float *tx [[buffer(5)]],
@@ -348,7 +352,7 @@ kernel void fused_slp(const device Group *table [[buffer(0)]], const device int 
                       const device float *harmonics [[buffer(8)]], const device float *fit [[buffer(9)]],
                       device float *work [[buffer(10)]], device float *g1 [[buffer(11)]],
                       device float *g3 [[buffer(12)]], device float *gas [[buffer(13)]],
-                      constant Fused &call [[buffer(14)]],
+                      constant Fused &call [[buffer(14)]], device float *f0 [[buffer(15)]],
                       uint block [[threadgroup_position_in_grid]],
                       uint thread_id [[thread_index_in_threadgroup]])
 {
@@ -362,7 +366,7 @@ kernel void fused_slp(const device Group *table [[buffer(0)]], const device int 
     contract(ranges, weights, fit + patch * uint(8 * n), w, call.stride, harmonics + patch * uint(slp_modes * rows),
              packed, rows, slp_modes, i);
     const device float *pos = sx + patch * uint(3 * rows), *tangent = ds + patch * uint(3 * rows);
-    project_targets<1>(table, rec, w, B, packed, nullptr, tx, pos, tangent, g1, g3, gas, nullptr, false, rows, start,
+    project_targets<1>(table, rec, w, B, packed, nullptr, tx, pos, tangent, g1, g3, gas, f0, call.field != 0, rows, start,
                        end, H, i);
     project_targets<2>(table, rec, w, B, packed, nullptr, tx, pos, tangent, g1, g3, gas, nullptr, false, rows, start,
                        end, H, i);
@@ -402,7 +406,8 @@ kernel void fused_slpn(const device Group *table [[buffer(0)]], const device int
 // linear(4,0:3,pairs) is lx, ly, lz and gas of the fit and of its three
 // derivatives, in the patch frame, for the close sum to contract. terms are
 // the gradients' and gradient holds 768*rows floats per threadgroup; work is
-// the DLP's.
+// the DLP's. With call.field, slot(3,pairs) and cubic(3,order,slots) are the
+// projection of qa16_metal_fused_bind_cubic.
 kernel void fused_dlpn(const device Group *table [[buffer(0)]], const device int *ranges [[buffer(1)]],
                        const device Weight *weights [[buffer(2)]], const device float4 *rec [[buffer(3)]],
                        const device int *offsets [[buffer(4)]], const device float *tx [[buffer(5)]],
@@ -412,6 +417,7 @@ kernel void fused_dlpn(const device Group *table [[buffer(0)]], const device int
                        device float *dot [[buffer(12)]], device float *linear [[buffer(13)]],
                        constant Fused &call [[buffer(14)]], const device Weight *terms [[buffer(15)]],
                        device packed_float4 *gradient [[buffer(16)]],
+                       const device int *slot [[buffer(17)]], const device float *cubic [[buffer(18)]],
                        uint block [[threadgroup_position_in_grid]],
                        uint thread_id [[thread_index_in_threadgroup]])
 {
@@ -430,7 +436,7 @@ kernel void fused_dlpn(const device Group *table [[buffer(0)]], const device int
     project_targets<4>(table, rec, w, B, packed, G, tx, pos, tangent, field, dot, linear, nullptr, false, rows, start,
                        end, H, i);
     project_targets<5>(table, rec, w, B, packed, G, tx, pos, tangent, field, dot, linear, nullptr, false, rows, start,
-                       end, H, i);
+                       end, H, i, call.field ? slot : nullptr, cubic);
 }
 
 // Stokes: SLPn's fields of four fits of a patch, combined target by target,
