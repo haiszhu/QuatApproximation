@@ -1,6 +1,7 @@
 #include "qa16_x86.h"
 #include <immintrin.h>
 #include <math.h>
+#include <stdlib.h>
 
 /* Compensated residual f-MD*x for fit refinement. Each lane retains the
  * scalar column order, including the FMA product error and TwoSum error. */
@@ -87,85 +88,72 @@ static inline void store_batch(double *a, int64_t stride, int lanes, __m256i mas
     }
 }
 
-/* Subtract q*b with an independent RHS in each lane. Keep the Fortran solve's
- * component and triangular-row accumulation order. */
+/* Subtract q*b in Hamilton component order, one RHS per lane. */
 static inline quaternion_batch subtract_left(quaternion_batch x, const double q[4], quaternion_batch b)
 {
     const __m256d q0 = _mm256_set1_pd(q[0]), q1 = _mm256_set1_pd(q[1]);
     const __m256d q2 = _mm256_set1_pd(q[2]), q3 = _mm256_set1_pd(q[3]);
-    for (int c = 0; c < 4; ++c) x.c[c] = _mm256_sub_pd(x.c[c],_mm256_mul_pd(q0,b.c[c]));
-    x.c[0] = _mm256_add_pd(x.c[0],_mm256_mul_pd(q1,b.c[1]));
-    x.c[1] = _mm256_sub_pd(x.c[1],_mm256_mul_pd(q1,b.c[0]));
-    x.c[2] = _mm256_add_pd(x.c[2],_mm256_mul_pd(q1,b.c[3]));
-    x.c[3] = _mm256_sub_pd(x.c[3],_mm256_mul_pd(q1,b.c[2]));
-    x.c[0] = _mm256_add_pd(x.c[0],_mm256_mul_pd(q2,b.c[2]));
-    x.c[1] = _mm256_sub_pd(x.c[1],_mm256_mul_pd(q2,b.c[3]));
-    x.c[2] = _mm256_sub_pd(x.c[2],_mm256_mul_pd(q2,b.c[0]));
-    x.c[3] = _mm256_add_pd(x.c[3],_mm256_mul_pd(q2,b.c[1]));
-    x.c[0] = _mm256_add_pd(x.c[0],_mm256_mul_pd(q3,b.c[3]));
-    x.c[1] = _mm256_add_pd(x.c[1],_mm256_mul_pd(q3,b.c[2]));
-    x.c[2] = _mm256_sub_pd(x.c[2],_mm256_mul_pd(q3,b.c[1]));
-    x.c[3] = _mm256_sub_pd(x.c[3],_mm256_mul_pd(q3,b.c[0]));
+    for (int c = 0; c < 4; ++c) x.c[c] = _mm256_fnmadd_pd(q0,b.c[c],x.c[c]);
+    x.c[0] = _mm256_fmadd_pd(q1,b.c[1],x.c[0]);
+    x.c[1] = _mm256_fnmadd_pd(q1,b.c[0],x.c[1]);
+    x.c[2] = _mm256_fmadd_pd(q1,b.c[3],x.c[2]);
+    x.c[3] = _mm256_fnmadd_pd(q1,b.c[2],x.c[3]);
+    x.c[0] = _mm256_fmadd_pd(q2,b.c[2],x.c[0]);
+    x.c[1] = _mm256_fnmadd_pd(q2,b.c[3],x.c[1]);
+    x.c[2] = _mm256_fnmadd_pd(q2,b.c[0],x.c[2]);
+    x.c[3] = _mm256_fmadd_pd(q2,b.c[1],x.c[3]);
+    x.c[0] = _mm256_fmadd_pd(q3,b.c[3],x.c[0]);
+    x.c[1] = _mm256_fmadd_pd(q3,b.c[2],x.c[1]);
+    x.c[2] = _mm256_fnmadd_pd(q3,b.c[1],x.c[2]);
+    x.c[3] = _mm256_fnmadd_pd(q3,b.c[0],x.c[3]);
     return x;
 }
 
+extern void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
+                   const double *, const int *, const double *, const int *, const double *, double *, const int *);
+
+/* Element (i,j) of component c in the Fortran array lu(n,n,4). */
+#define LU(c, i, j) lu[((int64_t)(c) * n + (j)) * n + (i)]
+
+/* Subtract a*b in left-component order, one panel row per lane. */
 static inline quaternion_batch matrix_product(quaternion_batch sum, quaternion_batch a, const double b[4])
 {
     const __m256d b0 = _mm256_set1_pd(b[0]), b1 = _mm256_set1_pd(b[1]);
     const __m256d b2 = _mm256_set1_pd(b[2]), b3 = _mm256_set1_pd(b[3]);
-    for (int c = 0; c < 4; ++c) sum.c[c] = _mm256_fnmadd_pd(a.c[c],b0,sum.c[c]);
-    sum.c[0] = _mm256_fmadd_pd(a.c[1],b1,sum.c[0]);
+    sum.c[0] = _mm256_fnmadd_pd(a.c[0],b0,sum.c[0]);
     sum.c[1] = _mm256_fnmadd_pd(a.c[0],b1,sum.c[1]);
-    sum.c[2] = _mm256_fnmadd_pd(a.c[3],b1,sum.c[2]);
-    sum.c[3] = _mm256_fmadd_pd(a.c[2],b1,sum.c[3]);
-    sum.c[0] = _mm256_fmadd_pd(a.c[2],b2,sum.c[0]);
-    sum.c[1] = _mm256_fmadd_pd(a.c[3],b2,sum.c[1]);
     sum.c[2] = _mm256_fnmadd_pd(a.c[0],b2,sum.c[2]);
-    sum.c[3] = _mm256_fnmadd_pd(a.c[1],b2,sum.c[3]);
-    sum.c[0] = _mm256_fmadd_pd(a.c[3],b3,sum.c[0]);
-    sum.c[1] = _mm256_fnmadd_pd(a.c[2],b3,sum.c[1]);
-    sum.c[2] = _mm256_fmadd_pd(a.c[1],b3,sum.c[2]);
     sum.c[3] = _mm256_fnmadd_pd(a.c[0],b3,sum.c[3]);
+    sum.c[0] = _mm256_fmadd_pd(a.c[1],b1,sum.c[0]);
+    sum.c[1] = _mm256_fnmadd_pd(a.c[1],b0,sum.c[1]);
+    sum.c[2] = _mm256_fmadd_pd(a.c[1],b3,sum.c[2]);
+    sum.c[3] = _mm256_fnmadd_pd(a.c[1],b2,sum.c[3]);
+    sum.c[0] = _mm256_fmadd_pd(a.c[2],b2,sum.c[0]);
+    sum.c[1] = _mm256_fnmadd_pd(a.c[2],b3,sum.c[1]);
+    sum.c[2] = _mm256_fnmadd_pd(a.c[2],b0,sum.c[2]);
+    sum.c[3] = _mm256_fmadd_pd(a.c[2],b1,sum.c[3]);
+    sum.c[0] = _mm256_fmadd_pd(a.c[3],b3,sum.c[0]);
+    sum.c[1] = _mm256_fmadd_pd(a.c[3],b2,sum.c[1]);
+    sum.c[2] = _mm256_fnmadd_pd(a.c[3],b1,sum.c[2]);
+    sum.c[3] = _mm256_fnmadd_pd(a.c[3],b0,sum.c[3]);
     return sum;
 }
 
-/* Right multiplication is noncommutative. Preserve the reference ordering
- * for each Hamilton component, including the last partial group. */
-static inline quaternion_batch right_product(quaternion_batch a, const double b[4])
+/* 2^-e for x = f*2^e with f in [0.5,1): an exact reciprocal scale for x. Zero
+ * when the power is outside the safe range and the caller must divide. */
+static double power_scale(double x)
 {
-    __m256d x=a.c[0], y=a.c[1], z=a.c[2], w=a.c[3];
-    return (quaternion_batch){{
-        x*b[0]-y*b[1]-z*b[2]-w*b[3],
-        x*b[1]+y*b[0]+z*b[3]-w*b[2],
-        x*b[2]-y*b[3]+z*b[0]+w*b[1],
-        x*b[3]+y*b[2]-z*b[1]+w*b[0]}};
+    int e;
+    frexp(x, &e);
+    return (e < -1000 || e > 1000) ? 0.0 : ldexp(1.0, -e);
 }
 
-/* Rank-one update of rows (k,end) of columns [first,last). Used for
- * both elimination within a panel and forward substitution into U12. */
-static inline void update_rows(double *lu, int64_t n, int k, int end, int first, int last)
+/* Factor [first,last). Only swap rows in the panel until it is complete. */
+static int factor_panel(int64_t n, int64_t first, int64_t last, double *lu,
+                        int32_t *pivots, double *upper)
 {
     const int64_t plane=n*n;
-    for (int j=first;j<last;j++) {
-        const double *u=lu+n*j+k;
-        double b[4]={u[0],u[plane],u[2*plane],u[3*plane]};
-        for (int64_t i=k+1;i<end;i+=4) {
-            int lanes=end-i<4?(int)(end-i):4;
-            __m256i mask=_mm256_setr_epi64x(-1,-(lanes>1),-(lanes>2),-(lanes>3));
-            quaternion_batch product=right_product(load_batch(lu+n*k+i,plane,lanes,mask),b);
-            quaternion_batch a=load_batch(lu+n*j+i,plane,lanes,mask);
-            for (int c=0;c<4;c++) a.c[c]-=product.c[c];
-            store_batch(lu+n*j+i,plane,lanes,mask,a);
-        }
-    }
-}
-
-/* Pivot selection is still data dependent. The score vectors share one
- * column scale. Scanning them in row order keeps maxloc's first tie. */
-int32_t qa16_x86_panel(int32_t size, int32_t first, int32_t last, double *lu, int32_t *pivots, double *scores)
-{
-    const int64_t n=size, plane=n*n;
-    for (int k=first;k<last;k++) {
+    for (int64_t k=first;k<last;k++) {
         double *col=lu+n*k;
         __m256d peak=_mm256_setzero_pd();
         for (int64_t i=k;i<n;i+=4) {
@@ -178,103 +166,206 @@ int32_t qa16_x86_panel(int32_t size, int32_t first, int32_t last, double *lu, in
         double scale=peak[0];
         for (int l=1;l<4;l++) if (peak[l]>scale) scale=peak[l];
         if (scale==0) return k+1;
+
+        /* First maximum in each lane, then first row across tied lanes. */
+        const double s=power_scale(scale);
+        __m256d best=_mm256_setzero_pd();
+        __m256d index=_mm256_setr_pd(k,k+1,k+2,k+3), best_row=index;
         for (int64_t i=k;i<n;i+=4) {
             int lanes=n-i<4?(int)(n-i):4;
             __m256i mask=_mm256_setr_epi64x(-1,-(lanes>1),-(lanes>2),-(lanes>3));
             quaternion_batch a=load_batch(col+i,plane,lanes,mask);
             __m256d sum=_mm256_setzero_pd();
             for (int c=0;c<4;c++) {
-                __m256d x=a.c[c]/scale;
+                __m256d x=s!=0 ? a.c[c]*s : a.c[c]/scale;
                 sum+=x*x;
             }
-            _mm256_maskstore_pd(scores+i,mask,sum);
+            best_row=_mm256_blendv_pd(best_row,index,_mm256_cmp_pd(sum,best,_CMP_GT_OQ));
+            best=_mm256_max_pd(sum,best);
+            index+=_mm256_set1_pd(4.0);
         }
-        int p=k;
-        for (int i=k+1;i<n;i++) if (scores[i]>scores[p]) p=i;
+        int m=0;
+        for (int i=1;i<4;i++)
+            if (best[i]>best[m] || (best[i]==best[m] && best_row[i]<best_row[m])) m=i;
+        int p=(int)best_row[m];
         pivots[k]=p+1;
-        if (p!=k) for (int64_t j=0;j<4*n;j++) {
-            double tmp=lu[j*n+k];
-            lu[j*n+k]=lu[j*n+p];
-            lu[j*n+p]=tmp;
+        if (p!=k) for (int c=0;c<4;c++) for (int64_t j=first;j<last;j++) {
+            double tmp=LU(c,k,j);
+            LU(c,k,j)=LU(c,p,j);
+            LU(c,p,j)=tmp;
         }
+
+        /* Right division uses the negative inverse with the subtracting product. */
         double inv[4],norm=0;
         scale=0;
         for (int c=0;c<4;c++) if (fabs(col[k+c*plane])>scale) scale=fabs(col[k+c*plane]);
+        const double ps=power_scale(scale);
         for (int c=0;c<4;c++) {
-            double x=col[k+c*plane]/scale;
+            double x=ps!=0 ? col[k+c*plane]*ps : col[k+c*plane]/scale;
             norm+=x*x;
-            inv[c]=c?-x:x;
+            inv[c]=c ? x : -x;
         }
         for (int c=0;c<4;c++) inv[c]/=norm;
+        for (int64_t j=k+1;j<last;j++)
+            for (int c=0;c<4;c++) upper[4*(j-first)+c]=LU(c,k,j);
         for (int64_t i=k+1;i<n;i+=4) {
             int lanes=n-i<4?(int)(n-i):4;
             __m256i mask=_mm256_setr_epi64x(-1,-(lanes>1),-(lanes>2),-(lanes>3));
             quaternion_batch a=load_batch(col+i,plane,lanes,mask);
-            for (int c=0;c<4;c++) a.c[c]/=scale;
-            store_batch(col+i,plane,lanes,mask,right_product(a,inv));
+            for (int c=0;c<4;c++) a.c[c]=ps!=0 ? a.c[c]*ps : a.c[c]/scale;
+            quaternion_batch r=matrix_product((quaternion_batch){0},a,inv);
+            store_batch(col+i,plane,lanes,mask,r);
+            for (int64_t j=k+1;j<last;j++) {
+                double *dst=&LU(0,i,j);
+                quaternion_batch x=load_batch(dst,plane,lanes,mask);
+                store_batch(dst,plane,lanes,mask,matrix_product(x,r,upper+4*(j-first)));
+            }
         }
-        update_rows(lu,n,k,size,k+1,last);
     }
-    for (int k=first;k<last-1;k++) update_rows(lu,n,k,last,last,size);
     return 0;
 }
 
-/* C -= L21*U12 for all four components in the same pass, amortizing the
- * loads of the left component planes over all quaternion products. */
-void qa16_x86_schur_update(int32_t n, int32_t first, int32_t last, double *lu)
+int32_t qa16_x86_quaternion_factor(int32_t size, double *lu, int32_t *pivots, int32_t block_size)
 {
-    const int64_t plane = (int64_t)n*n;
-    int64_t j = last;
-    /* The default 136-by-136 factorization leaves whole groups of four
-     * rows. Share a left quaternion vector across three output columns.
-     * Other panel widths and the final columns retain the masked path. */
-    if ((n-last)%4 == 0) {
-        const __m256i unused = _mm256_setzero_si256();
-        for (; j+2 < n; j += 3) {
-            for (int64_t i = last; i < n; i += 4) {
-                quaternion_batch sum[3];
-                for (int c = 0; c < 3; ++c)
-                    sum[c] = load_batch(lu+(j+c)*n+i, plane, 4, unused);
-                for (int64_t k = first; k < last; ++k) {
-                    quaternion_batch left = load_batch(lu+k*n+i, plane, 4, unused);
-                    for (int c = 0; c < 3; ++c) {
-                        const double *u = lu+(j+c)*n+k;
-                        const double b[4] = {u[0],u[plane],u[2*plane],u[3*plane]};
-                        sum[c] = matrix_product(sum[c], left, b);
-                    }
+    const int64_t n=size;
+    if (n<=0) return 0;
+    /* Check before modifying LU. Prefetch 2 KiB ahead into L2. */
+    const __m256i exponent=_mm256_set1_epi64x(0x7ff0000000000000LL);
+    for (int64_t i=0;i<4*n*n;i+=4) {
+        if (i+256<4*n*n) _mm_prefetch((const char *)(lu+i+256),_MM_HINT_T1);
+        __m256i x=_mm256_castpd_si256(_mm256_loadu_pd(lu+i));
+        __m256i bad=_mm256_cmpeq_epi64(_mm256_and_si256(x,exponent),exponent);
+        if (!_mm256_testz_si256(bad,bad)) return -1;
+    }
+    const int64_t step=block_size<1 ? 1 : block_size>n ? n : block_size;
+    /* Reuse the packed U12 buffer for the pivot row while factoring the panel. */
+    double *panel=malloc(4*step*(n>step ? n-step : 1)*sizeof(double));
+    if (!panel) return -1;
+    int info=0;
+    for (int64_t first=0;first<n;first+=step) {
+        const int64_t last=first+step<n ? first+step : n, w=last-first, t=n-last;
+        info=factor_panel(n,first,last,lu,pivots,panel);
+
+        /* Apply the completed pivots once per outside column, also on singular exit. */
+        const int64_t done=info ? info-1 : last;
+        for (int c=0;c<4;c++) for (int64_t j=0;j<n;j++) {
+            if (j>=first && j<last) continue;
+            double *x=&LU(c,0,j);
+            for (int64_t k=first;k<done;k++) {
+                int p=pivots[k]-1;
+                if (p==k) continue;
+                double tmp=x[k];
+                x[k]=x[p];
+                x[p]=tmp;
+            }
+        }
+        if (info || !t) break;
+
+        /* Solve L11 U12 = A12 across four contiguous columns of packed U12. */
+        const int64_t plane=w*t;
+        for (int c=0;c<4;c++)
+            for (int64_t r=0;r<w;r++)
+                for (int64_t j=0;j<t;j++) panel[c*plane+r*t+j]=LU(c,first+r,last+j);
+        for (int64_t r=1;r<w;r++)
+            for (int64_t h=0;h<r;h++) {
+                double a[4];
+                for (int c=0;c<4;c++) a[c]=LU(c,first+r,first+h);
+                for (int64_t j=0;j<t;j+=4) {
+                    const int lanes=t-j<4?(int)(t-j):4;
+                    const __m256i mask=_mm256_setr_epi64x(-1,-(lanes>1),-(lanes>2),-(lanes>3));
+                    double *dst=panel+r*t+j;
+                    quaternion_batch x=load_batch(dst,plane,lanes,mask);
+                    quaternion_batch b=load_batch(panel+h*t+j,plane,lanes,mask);
+                    store_batch(dst,plane,lanes,mask,subtract_left(x,a,b));
                 }
-                for (int c = 0; c < 3; ++c)
-                    store_batch(lu+(j+c)*n+i, plane, 4, unused, sum[c]);
             }
-        }
-    }
-    for (; j < n; ++j) {
-        for (int64_t i = last; i < n; i += 4) {
-            const int lanes = n-i < 4 ? (int)(n-i) : 4;
-            const __m256i mask = _mm256_setr_epi64x(-1, -(lanes > 1), -(lanes > 2), -(lanes > 3));
-            double *dst = lu+j*n+i;
-            quaternion_batch sum = load_batch(dst,plane,lanes,mask);
-            for (int64_t k = first; k < last; ++k) {
-                const double *u = lu+j*n+k;
-                const double b[4] = {u[0],u[plane],u[2*plane],u[3*plane]};
-                sum = matrix_product(sum,load_batch(lu+k*n+i,plane,lanes,mask),b);
+        for (int c=0;c<4;c++)
+            for (int64_t r=0;r<w;r++)
+                for (int64_t j=0;j<t;j++) LU(c,first+r,last+j)=panel[c*plane+r*t+j];
+
+        /* A22 -= L21*U12 in 16 real products. Full 8x4 tiles use eight AVX2
+         * accumulators. BLAS handles irregular sizes with the same packed U12. */
+        static const double sign[4][4] = {{-1, 1, 1, 1}, {-1, -1, -1, 1}, {-1, 1, -1, -1}, {-1, -1, 1, -1}};
+        for (int c=0;c<4;c++)
+            for (int left=0;left<4;left++) {
+                const double *a=&LU(left,last,first);
+                const double *b=panel+(left^c)*plane;
+                double *dst=&LU(c,last,last);
+                if (t%8) {
+                    const int trailing=t, width=w;
+                    const double one=1.0;
+                    dgemm_("N","T",&trailing,&trailing,&width,&sign[c][left],a,&size,
+                           b,&trailing,&one,dst,&size);
+                    continue;
+                }
+                const __m256d alpha=_mm256_set1_pd(sign[c][left]);
+                for (int64_t j=0;j<t;j+=4)
+                    for (int64_t i=0;i<t;i+=8) {
+                        __m256d lo[4]={0}, hi[4]={0};
+                        for (int64_t k=0;k<w;k++) {
+                            __m256d x=_mm256_loadu_pd(a+k*n+i), y=_mm256_loadu_pd(a+k*n+i+4);
+                            for (int v=0;v<4;v++) {
+                                const __m256d u=_mm256_set1_pd(b[k*t+j+v]);
+                                lo[v]=_mm256_fmadd_pd(x,u,lo[v]);
+                                hi[v]=_mm256_fmadd_pd(y,u,hi[v]);
+                            }
+                        }
+                        for (int v=0;v<4;v++) {
+                            double *d=dst+(j+v)*n+i;
+                            _mm256_storeu_pd(d,  _mm256_fmadd_pd(alpha,lo[v],_mm256_loadu_pd(d)));
+                            _mm256_storeu_pd(d+4,_mm256_fmadd_pd(alpha,hi[v],_mm256_loadu_pd(d+4)));
+                        }
+                    }
             }
-            store_batch(dst,plane,lanes,mask,sum);
-        }
     }
+    free(panel);
+    return info;
 }
 
-static inline quaternion_batch triangular_update(int64_t n, int32_t nrhs, int64_t i, int64_t first, int64_t last,
-                                                 const double *lu, const double *rhs, int lanes, __m256i mask)
+#undef LU
+
+/* Two rows share the solved RHS vectors. Finish the adjacent-row
+ * dependency after their common dot product, then divide on the left. */
+void qa16_x86_quaternion_leaf(int32_t n, int32_t nrhs, int32_t first, int32_t last,
+                             const double *restrict lu, double *restrict rhs, const double *restrict inverse)
 {
-    const int64_t lp = n*n, rp = n*nrhs;
-    quaternion_batch value = load_batch(rhs+i*nrhs,rp,lanes,mask);
-    for (int64_t j = first; j < last; ++j) {
-        const double *entry = lu+j*n+i;
-        const double q[4] = {entry[0],entry[lp],entry[2*lp],entry[3*lp]};
-        value = subtract_left(value,q,load_batch(rhs+j*nrhs,rp,lanes,mask));
+    const int64_t stride = n, lp = stride*n, rp = stride*nrhs;
+    const int step = inverse ? -1 : 1;
+    for (int k = 0; k < last-first; k += 2) {
+        const int64_t i = inverse ? last-1-k : first+k;
+        const int from = inverse ? i+1 : first, to = inverse ? last : i;
+        const int pair = k+1 < last-first;
+        for (int64_t r = 0; r < nrhs; r += 4) {
+            const int lanes = nrhs-r < 4 ? (int)(nrhs-r) : 4;
+            const __m256i mask = _mm256_setr_epi64x(-1, -(lanes > 1), -(lanes > 2), -(lanes > 3));
+            double *base = rhs+r;
+            quaternion_batch a = load_batch(base+i*nrhs,rp,lanes,mask), b;
+            if (pair) b = load_batch(base+(i+step)*nrhs,rp,lanes,mask);
+            for (int64_t j = from; j < to; ++j) {
+                const double *q = lu+j*n+i;
+                const quaternion_batch x = load_batch(base+j*nrhs,rp,lanes,mask);
+                a = subtract_left(a,(double[4]){q[0],q[lp],q[2*lp],q[3*lp]},x);
+                if (pair) {
+                    q += step;
+                    b = subtract_left(b,(double[4]){q[0],q[lp],q[2*lp],q[3*lp]},x);
+                }
+            }
+            if (inverse) {
+                const double *p = inverse+i;
+                a = subtract_left((quaternion_batch){0},(double[4]){-p[0],-p[stride],-p[2*stride],-p[3*stride]},a);
+            }
+            store_batch(base+i*nrhs,rp,lanes,mask,a);
+            if (pair) {
+                const double *q = lu+i*n+i+step;
+                b = subtract_left(b,(double[4]){q[0],q[lp],q[2*lp],q[3*lp]},a);
+                if (inverse) {
+                    const double *p = inverse+i+step;
+                    b = subtract_left((quaternion_batch){0},(double[4]){-p[0],-p[stride],-p[2*stride],-p[3*stride]},b);
+                }
+                store_batch(base+(i+step)*nrhs,rp,lanes,mask,b);
+            }
+        }
     }
-    return value;
 }
 
 void qa16_x86_quaternion_solve(int32_t n, int32_t nrhs, const double *lu, const int32_t *pivots,
@@ -293,15 +384,30 @@ void qa16_x86_quaternion_solve(int32_t n, int32_t nrhs, const double *lu, const 
             store_batch(base+i*nrhs,plane,lanes,mask,b);
             store_batch(base+p*nrhs,plane,lanes,mask,a);
         }
-        for (int64_t i = 1; i < n; ++i) {
-            const quaternion_batch value = triangular_update(n,nrhs,i,0,i,lu,base,lanes,mask);
-            store_batch(base+i*nrhs,plane,lanes,mask,value);
+    }
+    qa16_x86_quaternion_leaf(n,nrhs,0,n,lu,rhs,NULL);
+    qa16_x86_quaternion_leaf(n,nrhs,0,n,lu,rhs,inverse);
+}
+
+void qa16_x86_pack_pair(int32_t rows, int32_t cols, int32_t ld, int32_t ldp,
+                        const double *restrict a, const double *restrict b,
+                        double *restrict plus, double *restrict minus)
+{
+    int64_t n = rows;
+    if (rows == ld && rows == ldp) {
+        n *= cols;
+        cols = 1;
+    }
+    for (int64_t j = 0; j < cols; ++j) {
+        int64_t i = 0;
+        for (; i+3 < n; i += 4) {
+            const __m256d x = _mm256_loadu_pd(a+j*ld+i), y = _mm256_loadu_pd(b+j*ld+i);
+            _mm256_storeu_pd(plus+j*ldp+i,x+y);
+            _mm256_storeu_pd(minus+j*ldp+i,x-y);
         }
-        for (int64_t i = n-1; i >= 0; --i) {
-            const quaternion_batch value = triangular_update(n,nrhs,i,i+1,n,lu,base,lanes,mask);
-            const double negative_inverse[4] = {-inverse[i],-inverse[n+i],-inverse[2*(int64_t)n+i],-inverse[3*(int64_t)n+i]};
-            const quaternion_batch zero = {0};
-            store_batch(base+i*nrhs,plane,lanes,mask,subtract_left(zero,negative_inverse,value));
+        for (; i < n; ++i) {
+            plus[j*ldp+i] = a[j*ld+i]+b[j*ld+i];
+            minus[j*ldp+i] = a[j*ld+i]-b[j*ld+i];
         }
     }
 }

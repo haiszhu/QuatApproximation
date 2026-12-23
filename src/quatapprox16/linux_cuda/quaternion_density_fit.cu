@@ -1,4 +1,4 @@
-// FP64 and FP32 scalar DLP and SLP fits with one step of compensated iterative refinement.
+// Quaternion LU fits and fixed degree-eight FP32 least squares on VR16 samples.
 #include "qa16_cuda.h"
 #include <cstdint>
 #include <type_traits>
@@ -217,6 +217,91 @@ __device__ __forceinline__ Q<T> residual(const T *g, Q<T> rhs, const Q<T> *x, in
     return {r.hi+r.lo,a.hi+a.lo,b.hi+b.lo,c.hi+c.lo};
 }
 
+using F = Q<float>;
+constexpr int modes=QA16_QR8_MODES;
+constexpr int qr_size=n*modes+modes*(modes+1)/2;
+static_assert(sizeof(F)*qr_size==QA16_QR8_FLOATS*sizeof(float));
+
+__device__ F sum(F a,F b) { return {a.r+b.r,a.i+b.i,a.j+b.j,a.k+b.k}; }
+__device__ F times(F a,float b) { return {a.r*b,a.i*b,a.j*b,a.k*b}; }
+__device__ F conjugate(F a) { return {a.r,-a.i,-a.j,-a.k}; }
+__device__ float norm2(F a) { return a.r*a.r+a.i*a.i+a.j*a.j+a.k*a.k; }
+
+__device__ F patch_sum(F a,int i)
+{
+    static_assert(n==4*32+8);
+    __shared__ F partial[5];
+    const unsigned mask = i<128 ? 0xffffffffu : 0xffu;
+    #pragma unroll
+    for(int k=16;k;k/=2) {
+        const F b{__shfl_down_sync(mask,a.r,k),__shfl_down_sync(mask,a.i,k),
+                  __shfl_down_sync(mask,a.j,k),__shfl_down_sync(mask,a.k,k)};
+        if((i%32)+k < (i<128 ? 32 : 8)) a=sum(a,b);
+    }
+    if(i%32==0) partial[i/32]=a;
+    __syncthreads();
+    F result=sum(sum(partial[0],partial[1]),sum(sum(partial[2],partial[3]),partial[4]));
+    __syncthreads();
+    return result;
+}
+
+// Factor A(:,1:36) once at setup. Each thread owns one VR16 sample.
+// Q is stored by columns followed by packed columns of R with reciprocal
+// real diagonals. Reorthogonalize each new column before normalizing it.
+__global__ void factor_qr8(const float *grad,F *factors,int *info)
+{
+    const size_t p=blockIdx.x;
+    const int i=threadIdx.x;
+    F *q=factors+p*qr_size, *upper=q+n*modes;
+    F basis[modes];
+    for(int m=0;m<modes;m++) {
+        const float *g=grad+3*n*(p*modes+m)+i;
+        F v{0,g[0],g[n],g[2*n]};
+        const float input2=norm2(v);
+        F r{};
+        for(int pass=0;pass<2;pass++) {
+            for(int j=0;j<m;j++) {
+                const F row=conjugate(basis[j]);
+                const F dot=patch_sum(rounded_product(row,v),i);
+                if(i==j) r=sum(r,dot);
+                v=update(v,row,dot);
+            }
+        }
+        // Reject breakdown at setup, independent of all later densities.
+        const F norms=patch_sum({norm2(v),input2,0,0},i);
+        const float d2=norms.r;
+        if(!(d2>0x1p-46f*norms.i && isfinite(d2))) {
+            if(i==0) info[p]=m+1;
+            return;
+        }
+        const float inv=rsqrtf(d2);
+        q[m*n+i]=basis[m]=times(v,inv);
+        if(i<=m) upper[m*(m+1)/2+i]=i==m ? F{inv,0,0,0} : r;
+    }
+    if(i==0) info[p]=0;
+}
+
+// Project the remaining RHS onto each cached column, then solve R x=Q^H b.
+// The full-size output is zero above degree eight for the VR16 edge kernels.
+__device__ F solve_qr8(const F *q,F rhs,int i,F *x)
+{
+    const F *upper=q+n*modes;
+    F u{};
+    for(int j=0;j<modes;j++) {
+        const F row=conjugate(q[j*n+i]);
+        const F dot=patch_sum(rounded_product(row,rhs),i);
+        if(i==j) u=dot;
+        rhs=update(rhs,row,dot);
+    }
+    for(int j=modes-1;j>=0;j--) {
+        const F *col=upper+j*(j+1)/2;
+        if(i==j) x[i]=u=times(u,col[j].r);
+        __syncthreads();
+        if(i<j) u=update(u,conjugate(col[i]),x[j]);
+    }
+    return u;
+}
+
 // Apply the same refined quaternion solve to either right-hand side.
 template<class T>
 __device__ __forceinline__ Q<T> refined(const T *grad, const T *lu, Q<T> rhs,
@@ -230,9 +315,9 @@ __device__ __forceinline__ Q<T> refined(const T *grad, const T *lu, Q<T> rhs,
     return {v.r+c.r,v.i+c.i,v.j+c.j,v.k+c.k};
 }
 
-template<bool slp,bool slpn=false,bool vector_rhs=false,int columns=1,class T>
+template<bool slp,bool slpn=false,bool vector_rhs=false,int columns=1,bool qr8=false,class T>
 __global__ void fit(const T *__restrict__ grad, const T *__restrict__ sigma,
-                    const T *__restrict__ lu, const int *__restrict__ pivots,
+                    const T *__restrict__ factors, const int *__restrict__ pivots,
                     const int *__restrict__ info, T *__restrict__ a,
                     const T *normal=nullptr, const T *frame=nullptr, const T *fm=nullptr)
 {
@@ -244,25 +329,31 @@ __global__ void fit(const T *__restrict__ grad, const T *__restrict__ sigma,
     constexpr int pitch=n+(columns>1);
     const int i=threadIdx.x/columns, c=threadIdx.x%columns;
     const size_t patch=p+size_t(c)*gridDim.x;
-    lu += p*4*n*n;
+    static_assert(!qr8 || (columns==1 && std::is_same_v<T,float>));
     __shared__ Q<T> rows[columns][pitch], solutions[columns][pitch];
     Q<T> *solved=rows[c], *x=solutions[c];
     __shared__ int swaps[n];
-    __shared__ Q<T> tile[std::is_same_v<T,float> ? n : 1][tile_width+1];
+    __shared__ Q<T> tile[!qr8 && std::is_same_v<T,float> ? n : 1][tile_width+1];
     const T density = vector_rhs ? T(0) : sigma[p*n+i];
-    if(c==0) swaps[i] = pivots[p*n+i]-1;
     Diagonal<T> diag;
-    diag.prepare(load(lu,i,i));
-    __syncthreads();
-
-    // Trace the reverse pivot sequence once for both solutions.
-    int dst = i;
-    #pragma unroll 4
-    for (int j=n-1; j>=0; --j) {
-        int k = swaps[j];
-        dst = dst==j ? k : dst==k ? j : dst;
+    int dst=i;
+    if constexpr(!qr8) {
+        factors += p*4*n*n;
+        grad += p*3*n*n;
+        if(c==0) swaps[i]=pivots[p*n+i]-1;
+        diag.prepare(load(factors,i,i));
+        __syncthreads();
+        // Trace the reverse pivot sequence once for both solutions.
+        #pragma unroll 4
+        for(int j=n-1;j>=0;--j) {
+            const int k=swaps[j];
+            dst=dst==j ? k : dst==k ? j : dst;
+        }
     }
-    grad += p*3*n*n;
+    auto solve_rhs=[&](Q<T> b) {
+        if constexpr(qr8) return solve_qr8(reinterpret_cast<const F*>(factors)+p*qr_size,b,i,x);
+        else return refined(grad,factors,b,diag,i,dst,solved,x,tile);
+    };
     Q<T> rhs{density,0,0,0};
     T *out=a+(patch*(slp ? 2 : 1)*n+dst)*4;
     if constexpr(vector_rhs) {
@@ -277,21 +368,22 @@ __global__ void fit(const T *__restrict__ grad, const T *__restrict__ sigma,
                density*(f[2]*u[0]+f[5]*u[1]+f[8]*u[2])};
     }
     if constexpr(slp) {
-        Q<T> d=refined(grad,lu,rhs,diag,i,dst,solved,x,tile);
+        Q<T> d=solve_rhs(rhs);
         x[dst]=d;
         out[4*n]=d.r; out[4*n+1]=d.i; out[4*n+2]=d.j; out[4*n+3]=d.k;
         __syncthreads();
         // Reuse the same factor for g, with right-hand side -F d.
         Sum<T> r{},a1{},a2{},a3{};
-        for(int j=0;j<n;++j) {
-            const T h=-fm[(p*n+j)*n+i];
+        constexpr int width=qr8 ? modes : n;
+        for(int j=0;j<width;++j) {
+            const T h=-fm[(p*width+j)*n+i];
             r.add(h,x[j].r); a1.add(h,x[j].i);
             a2.add(h,x[j].j); a3.add(h,x[j].k);
         }
         rhs={r.hi+r.lo,a1.hi+a1.lo,a2.hi+a2.lo,a3.hi+a3.lo};
         __syncthreads();
     }
-    const Q<T> v=refined(grad,lu,rhs,diag,i,dst,solved,x,tile);
+    const Q<T> v=solve_rhs(rhs);
     out[0]=v.r; out[1]=v.i; out[2]=v.j; out[3]=v.k;
 }
 } // namespace
@@ -384,5 +476,39 @@ extern "C" cudaError_t qa16_cuda_vector_fit_many_r64(int count,int nrhs,const do
     if(nrhs==3) fit<false,false,true,3><<<count,3*n,0,stream>>>(grad,vector,lu,pivots,info,a);
     else if(nrhs==4) fit<false,false,true,4><<<count,4*n,0,stream>>>(grad,vector,lu,pivots,info,a);
     else return cudaErrorInvalidValue;
+    return cudaGetLastError();
+}
+
+extern "C" cudaError_t qa16_cuda_factor_qr8_r32(int count,const float *grad,float *qr,int *info,cudaStream_t stream)
+{
+    if(!count) return cudaSuccess;
+    if(count<0 || !grad || !qr || !info) return cudaErrorInvalidValue;
+    factor_qr8<<<count,n,0,stream>>>(grad,reinterpret_cast<F*>(qr),info);
+    return cudaGetLastError();
+}
+
+extern "C" cudaError_t qa16_cuda_fit_qr8_r32(int count,int kind,const float *qr,const int *info,
+    const float *sigma,const float *normal,const float *frame,const float *fm,float *a,cudaStream_t stream)
+{
+    if(!count) return cudaSuccess;
+    if(count<0 || !qr || !info || !sigma || !a) return cudaErrorInvalidValue;
+    if((kind==QA16_FIT_NORMAL || kind==QA16_FIT_SLP) && (!normal || !frame))
+        return cudaErrorInvalidValue;
+    switch(kind) {
+    case QA16_FIT_SCALAR:
+        fit<false,false,false,1,true,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a);
+        break;
+    case QA16_FIT_VECTOR:
+        fit<false,false,true,1,true,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a);
+        break;
+    case QA16_FIT_NORMAL:
+        fit<false,true,false,1,true,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a,normal,frame);
+        break;
+    case QA16_FIT_SLP:
+        if(!fm) return cudaErrorInvalidValue;
+        fit<true,false,false,1,true,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a,normal,frame,fm);
+        break;
+    default: return cudaErrorInvalidValue;
+    }
     return cudaGetLastError();
 }

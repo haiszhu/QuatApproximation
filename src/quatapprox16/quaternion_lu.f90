@@ -3,10 +3,11 @@ module quaternion_lu_mod
 #ifdef QUATAPPROX16_APPLE_ARM64
   use qa16_arm_mod, only: qa16_arm_sme_available, qa16_arm_quaternion_factor, qa16_arm_quaternion_solve_adjoint, &
        qa16_arm_quaternion_solve, qa16_arm_quaternion_leaf, qa16_arm_pack_pair
+#define QA16_PACK_PAIR qa16_arm_pack_pair
 #elif defined(QUATAPPROX16_LINUX_X86)
-  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-  use qa16_x86_mod, only: qa16_x86_panel, &
-       qa16_x86_adjoint_update, qa16_x86_schur_update, qa16_x86_quaternion_solve
+  use qa16_x86_mod, only: qa16_x86_quaternion_factor, qa16_x86_adjoint_update, &
+       qa16_x86_quaternion_solve, qa16_x86_quaternion_leaf, qa16_x86_pack_pair
+#define QA16_PACK_PAIR qa16_x86_pack_pair
 #endif
   implicit none
   private
@@ -60,11 +61,6 @@ contains
     real(real64) :: scores(n), scale, inv_pivot(4), scaled_pivot(4), pivot_scale, upper(4), swap
     integer :: k, pivot, i, j, component, first, last, width, trailing, step, left, right, h
 
-#ifdef QUATAPPROX16_LINUX_X86
-    logical :: finite_lu
-
-    finite_lu=all(ieee_is_finite(lu))
-#endif
     info=0
     step=default_block_size
     if (present(block_size)) step=max(1,block_size)
@@ -78,18 +74,17 @@ contains
     info=0
     step=default_block_size
     if (present(block_size)) step=max(1,block_size)
+#elif defined(QUATAPPROX16_LINUX_X86)
+    ! A 16-column panel leaves full 8-row tiles for the order-136 factors.
+    if (.not. present(block_size) .and. n==136) step=16
+    info=qa16_x86_quaternion_factor(n,lu,pivots,step)
+    if (info >= 0) return
+    info=0
+    if (.not. present(block_size)) step=default_block_size
 #endif
     do first=1,n,step
       last=min(first+step-1,n)
       width=last-first+1
-#ifdef QUATAPPROX16_LINUX_X86
-      if (finite_lu) then
-        info=qa16_x86_panel(n,first-1,last,lu,pivots,scores)
-        if (info/=0) return
-        if (last<n) call qa16_x86_schur_update(n,first-1,last,lu)
-        cycle
-      end if
-#endif
       do k=first,last
         ! One common scale preserves ordering while avoiding overflow in squared moduli.
         scale=maxval(abs(lu(k:n,k,:)))
@@ -211,14 +206,18 @@ contains
     real(real64), allocatable :: value(:,:)
 #ifdef QUATAPPROX16_APPLE_ARM64
     integer, parameter :: leaf_size=8, vr16_leaf_size=20, eight_product_width=16
+#elif defined(QUATAPPROX16_LINUX_X86)
+    integer, parameter :: leaf_size=20, eight_product_width=16
+    real(real64), allocatable :: inverse(:,:)
+    real(real64) :: scaled_pivot(4)
+    integer :: pivot_exponent
+#endif
+#if defined(QUATAPPROX16_APPLE_ARM64) || defined(QUATAPPROX16_LINUX_X86)
     integer :: i, c, ld
     real(real64), allocatable :: lu_blocks(:,:,:), rhs_blocks(:,:,:), half_products(:,:,:)
 #else
     real(real64) :: q(4), scaled_pivot(4)
     integer :: i, j, c, pivot_exponent, first, last, width, left, right
-#endif
-#ifdef QUATAPPROX16_LINUX_X86
-    real(real64), allocatable :: inverse(:,:)
 #endif
 
 #ifdef QUATAPPROX16_APPLE_ARM64
@@ -228,13 +227,15 @@ contains
     end if
     if (n<=0 .or. nrhs<=0) return
 #elif defined(QUATAPPROX16_LINUX_X86)
-    if (nrhs >= 4) then
-      allocate(inverse(n,4))
-      do i=1,n
-        pivot_exponent=exponent(maxval(abs(lu(i,i,:))))
-        scaled_pivot=scale(lu(i,i,:),-pivot_exponent)
-        inverse(i,:)=scale(conjugate(scaled_pivot)/sum(scaled_pivot*scaled_pivot),-pivot_exponent)
-      end do
+    if (n<=0 .or. nrhs<=0) return
+    allocate(inverse(n,4))
+    do i=1,n
+      pivot_exponent=exponent(maxval(abs(lu(i,i,:))))
+      scaled_pivot=scale(lu(i,i,:),-pivot_exponent)
+      inverse(i,:)=scale(conjugate(scaled_pivot)/sum(scaled_pivot*scaled_pivot),-pivot_exponent)
+    end do
+    ! For narrow fits the AVX2 leaf costs less than packing the block products.
+    if (nrhs<24) then
       call qa16_x86_quaternion_solve(n,nrhs,lu,pivots,inverse,rhs)
       return
     end if
@@ -248,7 +249,7 @@ contains
         rhs(:,pivots(i),c)=value(:,1)
       end do
     end do
-#ifdef QUATAPPROX16_APPLE_ARM64
+#if defined(QUATAPPROX16_APPLE_ARM64) || defined(QUATAPPROX16_LINUX_X86)
     ! Rounding the split to four rows leaves either half at most n/2+2 rows.
     ! Both triangular passes and all recursion levels share the same buffers.
     ld=n/2+2
@@ -317,7 +318,7 @@ contains
     end do
 #endif
 
-#ifdef QUATAPPROX16_APPLE_ARM64
+#if defined(QUATAPPROX16_APPLE_ARM64) || defined(QUATAPPROX16_LINUX_X86)
   contains
 
     ! Explicit shapes let the compiler vectorize across right-hand sides.
@@ -325,6 +326,9 @@ contains
       integer, intent(in) :: nrhs, n, lo, hi
       real(real64), intent(inout) :: value(nrhs,4), rhs(nrhs,n,4)
       logical, intent(in) :: lower
+#ifdef QUATAPPROX16_LINUX_X86
+      integer :: mid
+#else
       integer :: mid, first, last, stride, row, j, pivot_exponent
       real(real64) :: q(4), scaled_pivot(4)
 
@@ -346,6 +350,7 @@ contains
         end if
         return
       end if
+#endif
 
       if (hi-lo+1>leaf_size) then
         mid=lo-1+4*((hi-lo+1+4)/8)
@@ -361,6 +366,13 @@ contains
         return
       end if
 
+#ifdef QUATAPPROX16_LINUX_X86
+      if (lower) then
+        call qa16_x86_quaternion_leaf(n,nrhs,lo-1,hi,lu,rhs)
+      else
+        call qa16_x86_quaternion_leaf(n,nrhs,lo-1,hi,lu,rhs,inverse)
+      end if
+#else
       ! Unit lower leaves run forward. Upper leaves run backward and divide
       ! on the left by the diagonal pivot after subtracting the solved rows.
       if (lower) then
@@ -393,6 +405,7 @@ contains
           rhs(:,row,4)=q(1)*value(:,4)+q(2)*value(:,3)-q(3)*value(:,2)+q(4)*value(:,1)
         end if
       end do
+#endif
     end subroutine solve_triangle
 
     ! Subtract LU(dst,src) * RHS(src) in quaternion order. The RHS index
@@ -417,13 +430,13 @@ contains
       ! Pack both signs together. In P1:P4 the complementary LU and RHS
       ! factors belong to different products. Store each where it will be used.
       ! P1 = (d-c)(y-z), P2 = (a+b)(w+x), P3 = (a-b)(y+z), P4 = (c+d)(w-x).
-      call qa16_arm_pack_pair(rows,width,n,ld,lu(dst,src,4),lu(dst,src,3),lu_blocks(:,:,3),lu_blocks(:,:,1))
-      call qa16_arm_pack_pair(nrhs,width,nrhs,nrhs,rhs(1,src,3),rhs(1,src,4),rhs_blocks(:,:,2),rhs_blocks(:,:,1))
+      call QA16_PACK_PAIR(rows,width,n,ld,lu(dst,src,4),lu(dst,src,3),lu_blocks(:,:,3),lu_blocks(:,:,1))
+      call QA16_PACK_PAIR(nrhs,width,nrhs,nrhs,rhs(1,src,3),rhs(1,src,4),rhs_blocks(:,:,2),rhs_blocks(:,:,1))
       associate(lu_pack=>lu_blocks(:,:,1),rhs_pack=>rhs_blocks(:,:,1))
         call dgemm('N','T',nrhs,rows,width,-1.0_real64,rhs_pack,nrhs,lu_pack,ld,1.0_real64,rhs(1,dst,1),nrhs)
       end associate
-      call qa16_arm_pack_pair(rows,width,n,ld,lu(dst,src,1),lu(dst,src,2),lu_blocks(:,:,1),lu_blocks(:,:,2))
-      call qa16_arm_pack_pair(nrhs,width,nrhs,nrhs,rhs(1,src,1),rhs(1,src,2),rhs_blocks(:,:,1),rhs_blocks(:,:,3))
+      call QA16_PACK_PAIR(rows,width,n,ld,lu(dst,src,1),lu(dst,src,2),lu_blocks(:,:,1),lu_blocks(:,:,2))
+      call QA16_PACK_PAIR(nrhs,width,nrhs,nrhs,rhs(1,src,1),rhs(1,src,2),rhs_blocks(:,:,1),rhs_blocks(:,:,3))
       associate(lu_pack=>lu_blocks(:,:,1),rhs_pack=>rhs_blocks(:,:,1))
         call dgemm('N','T',nrhs,rows,width,-1.0_real64,rhs_pack,nrhs,lu_pack,ld,1.0_real64,rhs(1,dst,2),nrhs)
       end associate
@@ -436,16 +449,16 @@ contains
 
       ! P5 through P8 are shared. Fold the factor of one half into DGEMM.
       ! P5,P6 use (b+d)(x+y), (b-d)(x-y). P7,P8 use (a+c)(w-z), (a-c)(w+z).
-      call qa16_arm_pack_pair(rows,width,n,ld,lu(dst,src,2),lu(dst,src,4),lu_blocks(:,:,1),lu_blocks(:,:,2))
-      call qa16_arm_pack_pair(nrhs,width,nrhs,nrhs,rhs(1,src,2),rhs(1,src,3),rhs_blocks(:,:,1),rhs_blocks(:,:,2))
+      call QA16_PACK_PAIR(rows,width,n,ld,lu(dst,src,2),lu(dst,src,4),lu_blocks(:,:,1),lu_blocks(:,:,2))
+      call QA16_PACK_PAIR(nrhs,width,nrhs,nrhs,rhs(1,src,2),rhs(1,src,3),rhs_blocks(:,:,1),rhs_blocks(:,:,2))
       associate(lu_pack=>lu_blocks(:,:,1),rhs_pack=>rhs_blocks(:,:,1))
         call dgemm('N','T',nrhs,rows,width,0.5_real64,rhs_pack,nrhs,lu_pack,ld,0.0_real64,half_products(1,1,1),nrhs)
       end associate
       associate(lu_pack=>lu_blocks(:,:,2),rhs_pack=>rhs_blocks(:,:,2))
         call dgemm('N','T',nrhs,rows,width,0.5_real64,rhs_pack,nrhs,lu_pack,ld,0.0_real64,half_products(1,1,2),nrhs)
       end associate
-      call qa16_arm_pack_pair(rows,width,n,ld,lu(dst,src,1),lu(dst,src,3),lu_blocks(:,:,1),lu_blocks(:,:,2))
-      call qa16_arm_pack_pair(nrhs,width,nrhs,nrhs,rhs(1,src,1),rhs(1,src,4),rhs_blocks(:,:,2),rhs_blocks(:,:,1))
+      call QA16_PACK_PAIR(rows,width,n,ld,lu(dst,src,1),lu(dst,src,3),lu_blocks(:,:,1),lu_blocks(:,:,2))
+      call QA16_PACK_PAIR(nrhs,width,nrhs,nrhs,rhs(1,src,1),rhs(1,src,4),rhs_blocks(:,:,2),rhs_blocks(:,:,1))
       associate(lu_pack=>lu_blocks(:,:,1),rhs_pack=>rhs_blocks(:,:,1))
         call dgemm('N','T',nrhs,rows,width,0.5_real64,rhs_pack,nrhs,lu_pack,ld,0.0_real64,half_products(1,1,3),nrhs)
       end associate

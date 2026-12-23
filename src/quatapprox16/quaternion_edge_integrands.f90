@@ -2,10 +2,15 @@ module quaternion_edge_integrands_mod
   use, intrinsic :: iso_fortran_env, only: real64, int32, int64
   use local_expansion_translation_mod, only: qa16_solid_harmonics_r64, translate_batched
 #ifdef QUATAPPROX16_LINUX_X86
+  use, intrinsic :: iso_c_binding, only: c_bool
+#define QA16_APPLY_ARG , apply
   use qa16_x86_mod, only: qa16_x86_edge_gradients, qa16_x86_harmonic_pack, qa16_x86_edge_fields, &
        qa16_x86_extreme, qa16_x86_translate, qa16_x86_dlp_translate_edge, qa16_x86_slp_translate_edge, &
        qa16_x86_slpn_translate_edge, qa16_x86_dlpn_translate_edge, qa16_x86_dlpnn_translate_edge
+  use qa16_x86_mod, only: qa16_x86_dlp_edge_moments, qa16_x86_dlpn_backward
   use qa16_x86_mod, only: qa16_x86_edge_harmonics, qa16_x86_dlp_edge_translate, qa16_x86_slp_edge_translate
+#else
+#define QA16_APPLY_ARG
 #endif
 #ifdef QUATAPPROX16_APPLE_ARM64
   use qa16_arm_mod, only: qa16_arm_sme_available, qa16_arm_edge_fields, qa16_arm_edge_gradients, qa16_arm_gemm
@@ -29,7 +34,8 @@ module quaternion_edge_integrands_mod
   public :: qa16_sto3ddlpn_translate_edge_integrand_r64, qa16_sto3ddlpn_edge_translate_r64
   public :: qa16_lap3dslp_edge_translate_r64
 #elif defined(QUATAPPROX16_LINUX_X86)
-  public :: qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64
+  public :: qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64, qa16_lap3ddlpn_edge_translate_r64
+  public :: qa16_lap3ddlpnn_edge_translate_r64
 #endif
 
   integer, parameter :: nterms=16, nmodes=(nterms+1)**2, ncoeff=153, nhigher=ncoeff-3, gradient_width=2*nhigher
@@ -932,7 +938,7 @@ contains
 
   ! Scalar DLP matrix rows before contraction with the fitted densities.
   ! NEON consumes the derivative stencil inside backward LocLoc for all degrees.
-  subroutine qa16_lap3ddlp_edge_translate_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, w1, w3, omega, rows, f0_weights)
+  subroutine qa16_lap3ddlp_edge_translate_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, w1, w3, omega, rows, f0_weights QA16_APPLY_ARG)
     use local_expansion_translation_mod, only: qa16_omegasdlp_r64
     integer(int64), intent(in) :: m, nbd
     real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
@@ -940,6 +946,9 @@ contains
     real(real64), intent(out) :: rows(m,136,4)
     real(real64), intent(in), optional :: f0_weights(nbd,3,m)
     complex(real64), allocatable :: low(:,:,:)
+#ifdef QUATAPPROX16_LINUX_X86
+    logical(c_bool), optional, intent(in) :: apply
+#endif
     real(real64), allocatable :: weights(:,:,:), product(:,:,:)
 
     if (m <= 0) return
@@ -962,18 +971,19 @@ contains
 #ifdef QUATAPPROX16_APPLE_ARM64
     call qa16_arm_dlp_edge_translate(m,tx,product,low,rows)
 #else
-    call qa16_x86_dlp_edge_translate(m,tx,product,low,rows)
+    call qa16_x86_dlp_edge_translate(m,tx,product,low,rows,apply)
 #endif
   end subroutine
 
-#ifdef QUATAPPROX16_APPLE_ARM64
   ! DLPn has four moment sets per target. Keep the NEON scratch local to
   ! one batch. The three gradient blocks and optional scalar block can
   ! occupy disjoint rows of the same (4*m,136,4) contraction buffer.
   subroutine qa16_lap3ddlpn_edge_translate_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, w1, w3, w5, &
                                               omega, gradomega, moments, f0_weights, ssq_id, ssq_weights, &
-                                              ssq_linear, scalar_moments)
+                                              ssq_linear, scalar_moments QA16_APPLY_ARG)
+#ifdef QUATAPPROX16_APPLE_ARM64
     use qa16_arm_mod, only: qa16_arm_dlpn_backward
+#endif
     use local_expansion_translation_mod, only: qa16_omegasdlp_r64
     integer(int64), intent(in) :: m, nbd
     real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
@@ -983,17 +993,28 @@ contains
     real(real64), intent(in), optional :: f0_weights(nbd,3,3,m)
     integer(int64), intent(in), optional :: ssq_id(3,m)
     real(real64), intent(in), optional :: ssq_weights(nbd/3,3,0:3,*), ssq_linear(3,3,m)
+#ifdef QUATAPPROX16_LINUX_X86
+    logical(c_bool), optional, intent(in) :: apply
+    integer(int64), parameter :: dlpn_edge_batch=24
+#else
     integer(int64), parameter :: dlpn_edge_batch=32
+#endif
     integer(int64) :: first, last, nt, batch
     integer :: c
+#ifdef QUATAPPROX16_APPLE_ARM64
     logical :: use_sme
+#endif
 
     if (m <= 0) return
     if ((present(ssq_id).neqv.present(ssq_weights)).or.(present(ssq_id).neqv.present(ssq_linear))) &
       error stop 'quatapprox16: incomplete DLPn SSQ correction'
     if (present(ssq_id).and.present(f0_weights)) error stop 'quatapprox16: conflicting DLPn corrections'
+#ifdef QUATAPPROX16_APPLE_ARM64
     use_sme=qa16_arm_sme_available()/=0
     batch=merge(m,dlpn_edge_batch,use_sme)
+#else
+    batch=dlpn_edge_batch
+#endif
     do first=1,m,batch
       last=min(first+batch-1,m)
       nt=last-first+1
@@ -1016,11 +1037,17 @@ contains
                gradomega(:,first:last),ialpha)
         end if
 
+#ifdef QUATAPPROX16_APPLE_ARM64
         if (use_sme) then
           call qa16_omegasdlp_r64(nt,tx(:,first:last),ialpha,local_moments,gradient=.true.)
         else
           call qa16_arm_dlpn_backward(nt,tx(:,first:last),ialpha,local_moments)
         end if
+#elif defined(QUATAPPROX16_LINUX_X86)
+        call qa16_x86_dlpn_backward(nt,tx(:,first:last),ialpha,local_moments,apply)
+#else
+        call qa16_omegasdlp_r64(nt,tx(:,first:last),ialpha,local_moments,gradient=.true.)
+#endif
         do c=1,3
           moments((c-1)*m+first:(c-1)*m+last,:,:)=local_moments(:,:,:,c)
         end do
@@ -1035,14 +1062,21 @@ contains
 
   ! Transpose the corrected DLPnn edge weights in the local patch frame.
   ! Share I_0, I_x, I_y, I_z and the six I_uv sets across the Hessian rows.
+#ifdef QUATAPPROX16_APPLE_ARM64
   subroutine qa16_lap3ddlpnn_edge_translate_r64(m,tx,nbd,edge_basis,la,mu,omega,gradomega,hessomega,moments, &
                                                gradient_moments)
     use qa16_arm_mod, only: qa16_arm_dlpnn_backward, qa16_arm_dlpnn_backward_grad
+#else
+  subroutine qa16_lap3ddlpnn_edge_translate_r64(m,tx,nbd,edge_basis,la,mu,omega,gradomega,hessomega,moments)
+    use qa16_x86_mod, only: qa16_x86_dlpnn_backward
+#endif
     integer(int64), intent(in) :: m,nbd
     real(real64), intent(in) :: tx(3,m),edge_basis(nbd,edge_width),la(3,0:9,m),mu(3,0:9,nbd,m)
     real(real64), intent(in) :: omega(m),gradomega(3,m),hessomega(3,3,m)
     real(real64), intent(out) :: moments(6*m,136,4)
+#ifdef QUATAPPROX16_APPLE_ARM64
     real(real64), intent(out), optional :: gradient_moments(3*m,136,4)
+#endif
     integer(int64), parameter :: dlpnn_edge_batch=16
     integer, parameter :: ix(6)=[1,1,1,2,2,3],iy(6)=[1,2,3,2,3,3]
     integer(int64) :: first,last,nt,j,t
@@ -1057,7 +1091,12 @@ contains
         complex(real64), allocatable :: ialpha(:,:,:,:)
         real(real64), allocatable :: weights(:,:,:,:),local_moments(:,:,:,:)
 
+#ifdef QUATAPPROX16_LINUX_X86
+        real(real64), allocatable :: product(:,:,:)
+        allocate(ialpha(4,3,0:9,nt),weights(nbd,3,0:9,nt),local_moments(nt,136,4,6))
+#else
         allocate(ialpha(4,ncoeff,0:9,nt),weights(nbd,3,0:9,nt),local_moments(nt,136,4,merge(9,6,present(gradient_moments))))
+#endif
         do j=1,nt
           t=first+j-1
           angle(0)=omega(t)
@@ -1082,6 +1121,10 @@ contains
             end do
           end do
         end do
+#ifdef QUATAPPROX16_LINUX_X86
+        call edge_harmonic_product(10*nt,nbd,edge_basis,weights,product)
+        call qa16_x86_dlpnn_backward(nt,tx(:,first:last),product,ialpha,local_moments)
+#else
         ! One 255-column harmonic product for all ten sets on NEON.
         call contract_direct_field_transposed(10*nt,nbd,edge_basis,weights,ialpha,.true.)
         if (present(gradient_moments)) then
@@ -1092,6 +1135,7 @@ contains
         else
           call qa16_arm_dlpnn_backward(nt,tx(:,first:last),ialpha,local_moments)
         end if
+#endif
         do l=1,6
           moments((l-1)*m+first:(l-1)*m+last,:,:)=local_moments(:,:,:,l)
         end do
@@ -1099,6 +1143,7 @@ contains
     end do
   end subroutine qa16_lap3ddlpnn_edge_translate_r64
 
+#ifdef QUATAPPROX16_APPLE_ARM64
   ! Return H_line a and (J+J^T)a for local normal a. Keep the angular Hessian separate.
   subroutine qa16_sto3ddlpn_translate_edge_integrand_r64(m,tx,normal,nbd,edge_basis,fit,la,mu,omega,gradomega, &
                                                         line,gas,trace,sym_jac_a,info)
@@ -1183,7 +1228,7 @@ contains
   ! contribution uses the negative of the K3-corrected alpha product through
   ! degree 16, so one product supplies all three contributions.
   subroutine qa16_lap3dslp_edge_translate_r64(m, tx, nbd, sxbd, dsxbd, edge_basis, edge_values, &
-                                             w1, w3, omega, alpha, chi, f0_weights)
+                                             w1, w3, omega, alpha, chi, f0_weights QA16_APPLY_ARG)
     use local_expansion_translation_mod, only: qa16_omegasdlp_r64
     integer(int64), intent(in) :: m, nbd
     real(real64), intent(in) :: tx(3,m), sxbd(3,nbd), dsxbd(3,nbd), edge_basis(nbd,edge_width)
@@ -1191,6 +1236,9 @@ contains
     real(real64), intent(out) :: alpha(m,136,4), chi(m,136,4)
     real(real64), intent(in), optional :: f0_weights(nbd,3,m)
     integer(int32), parameter :: width=nmodes-1
+#ifdef QUATAPPROX16_LINUX_X86
+    logical(c_bool), optional, intent(in) :: apply
+#endif
     complex(real64), allocatable :: low(:,:,:)
     real(real64), allocatable :: weights(:,:,:), harmonics(:,:), product(:,:,:)
     integer :: l, p, row, col
@@ -1233,7 +1281,7 @@ contains
 #ifdef QUATAPPROX16_APPLE_ARM64
     call qa16_arm_slp_edge_translate(m,tx,product,low,alpha,chi)
 #else
-    call qa16_x86_slp_edge_translate(m,tx,product,low,alpha,chi)
+    call qa16_x86_slp_edge_translate(m,tx,product,low,alpha,chi,apply)
 #endif
   end subroutine
 #endif
@@ -1446,6 +1494,12 @@ contains
     if (use_harmonics .and. nbd > 0) then
       call edge_harmonic_product(ncol,nbd,edge_basis,weights,p)
       call qa16_arm_dlp_edge_moments(ncol,p,moments)
+      return
+    end if
+#elif defined(QUATAPPROX16_LINUX_X86)
+    if (use_harmonics .and. nbd > 0) then
+      call edge_harmonic_product(ncol,nbd,edge_basis,weights,p)
+      call qa16_x86_dlp_edge_moments(ncol,p,moments)
       return
     end if
 #endif
@@ -1810,6 +1864,8 @@ module qa16_lap3d_mod
   use quaternion_edge_integrands_mod, only: qa16_lap3dslp_edge_translate_r64
 #elif defined(QUATAPPROX16_LINUX_X86)
   use quaternion_edge_integrands_mod, only: qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64
+  use quaternion_edge_integrands_mod, only: qa16_lap3ddlpn_edge_translate_r64
+  use quaternion_edge_integrands_mod, only: qa16_lap3ddlpnn_edge_translate_r64
 #endif
   use local_expansion_translation_mod, only: qa16_lap3ddlp_translate_r64, qa16_lap3dslp_translate_r64, &
                                              qa16_lap3ddlpn_translate_r64, qa16_solid_harmonics_r64, qa16_omegasdlp_r64
@@ -1833,7 +1889,8 @@ module qa16_lap3d_mod
   public :: qa16_lap3ddlpnn_edge_translate_r64
   public :: qa16_lap3dslp_edge_translate_r64
 #elif defined(QUATAPPROX16_LINUX_X86)
-  public :: qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64
+  public :: qa16_lap3ddlp_edge_translate_r64, qa16_lap3dslp_edge_translate_r64, qa16_lap3ddlpn_edge_translate_r64
+  public :: qa16_lap3ddlpnn_edge_translate_r64
 #endif
 
   integer, parameter :: nterms=16, nsource=136, nfit=4*nsource, ncoeff=153

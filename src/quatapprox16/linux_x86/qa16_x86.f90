@@ -1,16 +1,56 @@
 module qa16_x86_mod
-  use, intrinsic :: iso_c_binding, only: c_int, c_int32_t, c_int64_t, c_double, c_double_complex
+  use, intrinsic :: iso_c_binding, only: c_bool, c_int, c_int32_t, c_int64_t, c_double, c_double_complex
   implicit none
   private
   public :: qa16_x86_build_matrix, qa16_x86_edge_gradients, qa16_x86_harmonic_pack
   public :: qa16_x86_edge_fields, qa16_x86_compensated_residual, qa16_x86_translate, qa16_x86_omegasdlp
-  public :: qa16_x86_panel, qa16_x86_extreme
-  public :: qa16_x86_adjoint_update, qa16_x86_schur_update, qa16_x86_quaternion_solve
+  public :: qa16_x86_quaternion_factor, qa16_x86_extreme
+  public :: qa16_x86_adjoint_update, qa16_x86_quaternion_solve, qa16_x86_quaternion_leaf
   public :: qa16_x86_dlp_translate_edge, qa16_x86_slp_translate_edge, qa16_x86_slpn_translate_edge
   public :: qa16_x86_dlpn_translate_edge, qa16_x86_dlpnn_translate_edge
   public :: qa16_x86_fit_trace3, qa16_x86_edge_harmonics, qa16_x86_dlp_edge_translate, qa16_x86_slp_edge_translate
+  public :: qa16_x86_dlp_edge_moments, qa16_x86_dlpn_backward
+  public :: qa16_x86_pack_pair, qa16_x86_dlpnn_backward, qa16_x86_sto_slpn_traces
 
   interface
+    subroutine qa16_x86_pack_pair(rows,cols,ld,ldp,a,b,plus,minus) bind(C)
+      import :: c_int32_t, c_double
+      integer(c_int32_t), value :: rows,cols,ld,ldp
+      real(c_double), intent(in) :: a(*), b(*)
+      real(c_double), intent(out) :: plus(*), minus(*)
+    end subroutine
+
+    subroutine qa16_x86_dlp_edge_moments(ncol,product,moments) bind(C)
+      import :: c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: ncol
+      real(c_double), intent(in) :: product(*)
+      complex(c_double_complex), intent(inout) :: moments(*)
+    end subroutine
+
+    subroutine qa16_x86_dlpn_backward(m,tx,moments,rows,apply) bind(C)
+      import :: c_bool, c_int64_t, c_double, c_double_complex
+      logical(c_bool), optional, intent(in) :: apply
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(*)
+      complex(c_double_complex), intent(in) :: moments(*)
+      real(c_double), intent(out) :: rows(*)
+    end subroutine
+
+    subroutine qa16_x86_dlpnn_backward(m,tx,product,low,rows) bind(C)
+      import :: c_int64_t, c_double, c_double_complex
+      integer(c_int64_t), value :: m
+      real(c_double), intent(in) :: tx(*), product(*)
+      complex(c_double_complex), intent(in) :: low(*)
+      real(c_double), intent(out) :: rows(*)
+    end subroutine
+
+    integer(c_int) function qa16_x86_sto_slpn_traces(nedge,x,a,grad,values) bind(C)
+      import :: c_int, c_double
+      integer(c_int), value :: nedge
+      real(c_double), intent(in) :: x(3,136+nedge), a(4,136,544)
+      real(c_double), intent(out) :: grad(136,3,544), values(nedge,544)
+    end function
+
     subroutine qa16_x86_fit_trace3(m,x,a,grad,values) bind(C)
       import :: c_int64_t, c_double
       integer(c_int64_t), value :: m
@@ -25,16 +65,18 @@ module qa16_x86_mod
       real(c_double), intent(out) :: harmonics(*)
     end subroutine
 
-    subroutine qa16_x86_dlp_edge_translate(m,tx,product,low,omega) bind(C)
-      import :: c_int64_t, c_double, c_double_complex
+    subroutine qa16_x86_dlp_edge_translate(m,tx,product,low,omega,apply) bind(C)
+      import :: c_bool, c_int64_t, c_double, c_double_complex
+      logical(c_bool), optional, intent(in) :: apply
       integer(c_int64_t), value :: m
       real(c_double), intent(in) :: tx(*), product(*)
       complex(c_double_complex), intent(in) :: low(*)
       real(c_double), intent(out) :: omega(*)
     end subroutine
 
-    subroutine qa16_x86_slp_edge_translate(m,tx,product,low,alpha,chi) bind(C)
-      import :: c_int64_t, c_double, c_double_complex
+    subroutine qa16_x86_slp_edge_translate(m,tx,product,low,alpha,chi,apply) bind(C)
+      import :: c_bool, c_int64_t, c_double, c_double_complex
+      logical(c_bool), optional, intent(in) :: apply
       integer(c_int64_t), value :: m
       real(c_double), intent(in) :: tx(*), product(*)
       complex(c_double_complex), intent(in) :: low(*)
@@ -165,18 +207,19 @@ module qa16_x86_mod
       real(c_double), intent(inout) :: value(*)
     end subroutine
 
-    integer(c_int32_t) function qa16_x86_panel(n,first,last,lu,pivots,scores) bind(C)
+    integer(c_int32_t) function qa16_x86_quaternion_factor(n,lu,pivots,block_size) bind(C)
       import c_int32_t,c_double
-      integer(c_int32_t), value :: n,first,last
+      integer(c_int32_t), value :: n,block_size
       real(c_double), intent(inout) :: lu(*)
-      integer(c_int32_t), intent(inout) :: pivots(*)
-      real(c_double), intent(out) :: scores(*)
+      integer(c_int32_t), intent(out) :: pivots(*)
     end function
 
-    subroutine qa16_x86_schur_update(n,first,last,lu) bind(C)
-      import c_int32_t, c_double
-      integer(c_int32_t), value :: n,first,last
-      real(c_double), intent(inout) :: lu(*)
+    subroutine qa16_x86_quaternion_leaf(n,nrhs,first,last,lu,rhs,inverse) bind(C)
+      import :: c_int32_t, c_double
+      integer(c_int32_t), value :: n,nrhs,first,last
+      real(c_double), intent(in) :: lu(*)
+      real(c_double), intent(inout) :: rhs(*)
+      real(c_double), intent(in), optional :: inverse(*)
     end subroutine
 
     subroutine qa16_x86_quaternion_solve(n,nrhs,lu,pivots,inverse,rhs) bind(C)

@@ -34,7 +34,7 @@ static void make_tables(void)
     }
 }
 
-typedef struct { __m256d re, im; } cvec;
+typedef qa16_x86_complex4 cvec;
 
 static inline __m256d negate(__m256d x) { return _mm256_xor_pd(x, _mm256_set1_pd(-0.0)); }
 
@@ -229,6 +229,32 @@ void qa16_x86_displacement(int64_t count, const double *tx, double *re, double *
     }
 }
 
+/* The backward pass consumes one complex harmonic at four targets.
+ * Emit the value and optional xyz derivatives in that layout directly. */
+void qa16_x86_backward_harmonics(int count, const double *tx, int top, int gradient,
+                                cvec out[][NCOEFF])
+{
+    pthread_once(&tables_once, make_tables);
+    __m256d x1, x2, x3;
+    load_points(tx, 0, count, &x1, &x2, &x3);
+    // The recurrence uses axes y,z,x. Differentiating -tx reverses the sign.
+    static const int axis[3] = {2, 0, 1};
+    x1 = negate(x1);
+    x2 = negate(x2);
+    x3 = negate(x3);
+#define EMIT_VALUE(n, p, h, g) out[0][(n)*((n)+1)/2+(p)] = (h)
+#define EMIT_GRAD(n, p, h, g) do {                                                      \
+        const int row = (n)*((n)+1)/2+(p);                                              \
+        out[0][row] = (h);                                                              \
+        for (int c = 0; c < 3; ++c)                                                     \
+            out[c+1][row] = (cvec){negate((g)[axis[c]].re), negate((g)[axis[c]].im)};   \
+    } while (0)
+    if (gradient) HARMONIC_RECURRENCE(x1, x2, x3, top, 1, EMIT_GRAD);
+    else HARMONIC_RECURRENCE(x1, x2, x3, top, 0, EMIT_VALUE);
+#undef EMIT_GRAD
+#undef EMIT_VALUE
+}
+
 /* Keep each recurrence result as four adjacent targets. Pad the final
  * group with the last live point. Only live lanes reach the Fortran arrays. */
 void qa16_x86_displacement4(int count, const double *tx, double *re, double *im, int pitch, int top)
@@ -355,19 +381,16 @@ static inline void trace_values(int64_t count, const double *x, int degree, int 
     }
 }
 
-__attribute__((target("avx2,fma")))
-void qa16_x86_fit_trace3(int64_t m, const double *x, const double *a, double *grad, double *values)
+static inline void trace_coefficients(int fields, const double *a, double f[][2][3], double g[][2][9])
 {
-    double f[NSOURCE][2][3] = {0}, g[NSOURCE-NTERMS][2][9] = {0};
-    pthread_once(&tables_once,make_tables);
-    /* Lower the three quaternion fits to scalar fields, then differentiate
+    /* Lower up to three quaternion fits to scalar fields, then differentiate
      * those fields. The polar axis is x and the orders are nonnegative. */
     for (int n = 1; n <= NTERMS; ++n) {
         for (int p = 1; p <= n; ++p) {
             const int k = n*(n-1)/2+p-1;
             const double axial = sqrt((n-p)*(n+p)), up = 0.5*sqrt((n-p)*(n-p-1));
             const double down = 0.5*sqrt((n+p)*(n+p-1));
-            for (int j = 0; j < 3; ++j) {
+            for (int j = 0; j < fields; ++j) {
                 const double *q = a+4*(j*NSOURCE+k);
                 if (p < n) f[k+1][1][j] -= axial*q[1];
                 if (p+1 < n) {
@@ -384,7 +407,7 @@ void qa16_x86_fit_trace3(int64_t m, const double *x, const double *a, double *gr
             const int k = n*(n-1)/2+p;
             const double axial = sqrt((n-p)*(n+p)), up = (p ? 0.5 : 1)*sqrt((n-p)*(n-p-1));
             const double down = 0.5*sqrt((n+p)*(n+p-1));
-            for (int j = 0; j < 3; ++j) {
+            for (int j = 0; j < fields; ++j) {
                 const double u = f[k+n][0][j], v = f[k+n][1][j];
                 const int r = 3*j;
                 if (p < n) {
@@ -408,6 +431,67 @@ void qa16_x86_fit_trace3(int64_t m, const double *x, const double *a, double *gr
             }
         }
     }
+}
+
+__attribute__((target("avx2,fma")))
+void qa16_x86_fit_trace3(int64_t m, const double *x, const double *a, double *grad, double *values)
+{
+    double f[NSOURCE][2][3] = {0}, g[NSOURCE-NTERMS][2][9] = {0};
+    pthread_once(&tables_once,make_tables);
+    trace_coefficients(3,a,f,g);
     trace_values(NSOURCE,x,NTERMS-2,9,g,grad);
     trace_values(m-NSOURCE,x+3*NSOURCE,NTERMS-1,3,f,values);
+}
+
+extern void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
+                   const double *, const int *, const double *, const int *, const double *, double *, const int *);
+
+// All 544 Stokes SLPn fits share the VR derivative and edge value bases.
+int qa16_x86_sto_slpn_traces(int nedge, const double *x, const double *a, double *grad, double *values)
+{
+    const int nv = NSOURCE, nf = 4*NSOURCE, ng = 3*nf;
+    const int kg = (NTERMS-1)*(NTERMS-1), kf = NTERMS*NTERMS;
+    const double one = 1, zero = 0;
+    if (nedge <= 0) return 1;
+    double *hg = malloc(((size_t)kg*(nv+ng) + kf*((size_t)nedge+nf))*sizeof(double));
+    if (!hg) return 1;
+    double *hf = hg+nv*kg, *cg = hf+(size_t)nedge*kf, *cf = cg+ng*kg;
+    pthread_once(&tables_once,make_tables);
+    for (int edge = 0; edge <= 1; ++edge) {
+        const int count = edge ? nedge : nv;
+        for (int i = 0; i < count; i += 4) {
+            __m256d x1, x2, x3;
+            load_points(edge ? x+3*nv : x,i,count,&x1,&x2,&x3);
+            double *dst = (edge ? hf : hg)+i;
+            const __m256i mask = _mm256_setr_epi64x(-1,-(i+1<count),-(i+2<count),-(i+3<count));
+            int col = 0;
+#define EMIT_BASIS(n,p,h,g) do {                                                 \
+            _mm256_maskstore_pd(dst+col++*count,mask,(h).re);                     \
+            if (p) _mm256_maskstore_pd(dst+col++*count,mask,(h).im);              \
+        } while (0)
+            HARMONIC_RECURRENCE(x1,x2,x3,NTERMS-2+edge,0,EMIT_BASIS);
+#undef EMIT_BASIS
+        }
+    }
+    for (int col = 0; col < nf; col += 3) {
+        const int fields = nf-col < 3 ? nf-col : 3;
+        double f[NSOURCE][2][3] = {0}, g[NSOURCE-NTERMS][2][9] = {0};
+        trace_coefficients(fields,a+4*nv*col,f,g);
+        int v = 0, u = 0;
+        for (int p = 0; p < NTERMS; ++p)
+            for (int n = p; n < NTERMS; ++n) {
+                const int k = n*(n+1)/2+p;
+                for (int im = 0; im <= (p != 0); ++im) {
+                    for (int j = 0; j < fields; ++j) cf[(col+j)*kf+v] = f[k][im][j];
+                    ++v;
+                    if (n == NTERMS-1) continue;
+                    for (int j = 0; j < 3*fields; ++j) cg[(3*col+j)*kg+u] = g[k][im][j];
+                    ++u;
+                }
+            }
+    }
+    dgemm_("N","N",&nv,&ng,&kg,&one,hg,&nv,cg,&kg,&zero,grad,&nv);
+    dgemm_("N","N",&nedge,&nf,&kf,&one,hf,&nedge,cf,&kf,&zero,values,&nedge);
+    free(hg);
+    return 0;
 }

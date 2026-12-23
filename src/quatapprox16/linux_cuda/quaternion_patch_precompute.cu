@@ -96,20 +96,20 @@ struct Mode {
     Vec<T> g;
 };
 
-template<class T,class R,class Emit>
+template<int order=degree,class T,class R,class Emit>
 __device__ void surface_modes(Vec<T> x,const Pair<R> *tab,Emit emit) {
     Pair<T> y{1,0},dy{};
     T r2=x.y*x.y+x.z*x.z+x.x*x.x;
-    for (int p=1;p<=degree;++p) {
+    for (int p=1;p<=order;++p) {
         T k=tab[index_of(p,p)].x;
         // The diagonal is analytic in y+i*z, so Im(d/dz)=Re(d/dy).
         dy={-k*(x.y*dy.x-x.z*dy.y+y.x),-k*(x.y*dy.y+x.z*dy.x+y.y)};
         y=diagonal(y,k,x);
         Mode<T> last{},cur{y.y,{0,dy.y,dy.x}};
-        for (int l=p;l<=degree;++l) {
+        for (int l=p;l<=order;++l) {
             int m=l*(l-1)/2+p-1;
             emit(m,cur);
-            if (l==degree) break;
+            if (l==order) break;
             auto a=tab[index_of(l+1,p)];
             Pair<T> t{a.x,a.y};
             Mode<T> next;
@@ -121,16 +121,16 @@ __device__ void surface_modes(Vec<T> x,const Pair<R> *tab,Emit emit) {
     }
 }
 
-template<class T>
+template<int order,class T>
 __device__ void surface(int row,Vec<T> x,const Pair<T> *tab,T *grad,T *lu,T *fm) {
-    surface_modes(x,tab,[&](int m,Mode<T> cur) {
+    surface_modes<order>(x,tab,[&](int m,Mode<T> cur) {
             // Three MD rows of blocks (X,Y,Z), with node as the fast index.
             if (fm) fm[m*N+row]=cur.value;
             T *dst=grad+3*N*m+row;
             dst[0]=cur.g.x; dst[N]=cur.g.y; dst[2*N]=cur.g.z;
             // The FP32 factorizer stores each quaternion contiguously, with
             // the source node as column. Adjacent lanes write adjacent float4s.
-            if constexpr (std::is_same_v<T,float>)
+            if constexpr (std::is_same_v<T,float> && order==degree)
                 reinterpret_cast<float4*>(lu)[m*N+row]=make_float4(0,-cur.g.x,-cur.g.y,-cur.g.z);
     });
 }
@@ -258,7 +258,7 @@ __device__ void transpose_grad(const double *grad,double *lu) {
     }
 }
 
-template<int rows,bool slp,class T>
+template<int rows,bool slp,int fit_degree,class T>
 __global__ void __launch_bounds__(threads,4) prepare(const T *sx,const T *sw,const T *vertices,
     const T *edge,const T *deriv,T *frames,T *grad,T *lu,
     T *fm,T *local_edge,T *local_deriv,T *h,int *info) {
@@ -299,7 +299,9 @@ __global__ void __launch_bounds__(threads,4) prepare(const T *sx,const T *sw,con
         frame.save(frames+13*p);
         info[p]=0;
     }
-    if (i<N) surface(i,point,tab,grad+3*plane*p,lu+4*plane*p,fm ? fm+plane*p : nullptr);
+    constexpr int stride=N*fit_degree*(fit_degree+1)/2;
+    if (i<N) surface<fit_degree>(i,point,tab,grad+3*stride*p,lu ? lu+4*plane*p : nullptr,
+                                 fm ? fm+stride*p : nullptr);
     if (j>=0 && j<rows) {
         store(local_edge+3*(p*rows+j),point);
         store(local_deriv+3*(p*rows+j),tangent);
@@ -322,23 +324,23 @@ __global__ void local_targets(const int *off,const T *frames,const T *tx,T *out)
     }
 }
 
-template<bool slp,class T>
+template<bool slp,int fit_degree=degree,class T>
 cudaError_t launch_prepare(int count,int order,
     const T *sx,const T *sw,const T *vertices,const T *edge,
     const T *deriv,T *frame,T *grad,T *lu,T *fm,
     T *local_edge,T *local_deriv,T *harmonics,int *info,cudaStream_t stream) {
     if (count<0 || (order!=16 && order!=24)) return cudaErrorInvalidValue;
     if (!count) return cudaSuccess;
-    if (!sx || !sw || !vertices || !edge || !deriv || !frame || !grad || !lu || (slp && !fm) ||
+    if (!sx || !sw || !vertices || !edge || !deriv || !frame || !grad || (fit_degree==degree && !lu) || (slp && !fm) ||
         !local_edge || !local_deriv || !harmonics || !info) return cudaErrorInvalidValue;
     if constexpr (std::is_same_v<T,float>) {
         if (reinterpret_cast<std::uintptr_t>(lu)%alignof(float4)) return cudaErrorInvalidValue;
     }
     if (order==16)
-        prepare<48,slp><<<count,threads,0,stream>>>(sx,sw,vertices,edge,deriv,frame,grad,lu,fm,
+        prepare<48,slp,fit_degree><<<count,threads,0,stream>>>(sx,sw,vertices,edge,deriv,frame,grad,lu,fm,
                                             local_edge,local_deriv,harmonics,info);
     else
-        prepare<72,slp><<<count,threads,0,stream>>>(sx,sw,vertices,edge,deriv,frame,grad,lu,fm,
+        prepare<72,slp,fit_degree><<<count,threads,0,stream>>>(sx,sw,vertices,edge,deriv,frame,grad,lu,fm,
                                             local_edge,local_deriv,harmonics,info);
     return cudaGetLastError();
 }
@@ -419,4 +421,14 @@ extern "C" cudaError_t qa16_cuda_fit_trace_r32(int count,int order,const float *
        !a || !grad || !edge_values) return cudaErrorInvalidValue;
     fit_trace<<<count,256,0,stream>>>(order,frame,sx,snx,boundary,a,grad,edge_values);
     return cudaGetLastError();
+}
+
+extern "C" cudaError_t qa16_cuda_precompute_qr8_r32(int count,int order,
+    const float *sx,const float *sw,const float *vertices,const float *edge,
+    const float *deriv,float *frame,float *grad,float *fm,
+    float *local_edge,float *local_deriv,float *harmonics,int *info,cudaStream_t stream) {
+    static_assert(QA16_QR8_MODES==8*9/2);
+    auto run=fm ? launch_prepare<true,8,float> : launch_prepare<false,8,float>;
+    return run(count,order,sx,sw,vertices,edge,deriv,frame,grad,nullptr,fm,
+               local_edge,local_deriv,harmonics,info,stream);
 }

@@ -70,6 +70,24 @@ cudaError_t qa16_cuda_quaternion_factor(int count, double *lu, int *pivots,
 cudaError_t qa16_cuda_quaternion_factor_f32_rows(int count, float *lu, int *pivots,
                                                 int *info, cudaStream_t stream);
 
+/* Fixed degree 8 on all 136 VR16 nodes. Fortran layouts append count.
+ * Compact grad(136,3,36) and optional fm(136,36) use the first 36 modes.
+ * Non-null fm requests the SLP edge layout (288 columns, otherwise 256).
+ * Factor once into qr(QA16_QR8_FLOATS). A dependent or nonfinite column
+ * sets info to the one-based column index. Check each setup call's info.
+ * Fit returns 136 coefficients, zero after column 36, in the existing
+ * DLP, vector, SLPn and SLP layouts. NORMAL and SLP need normal and frame.
+ * Only SLP needs fm. Patches with nonzero info leave their output untouched. */
+enum { QA16_FIT_SCALAR, QA16_FIT_VECTOR, QA16_FIT_NORMAL, QA16_FIT_SLP };
+enum { QA16_QR8_MODES=36, QA16_QR8_FLOATS=4*QA16_QR8_MODES*(2*136+QA16_QR8_MODES+1)/2 };
+cudaError_t qa16_cuda_precompute_qr8_r32(int count,int order,
+    const float *sx,const float *sw,const float *vertices,const float *edge,
+    const float *deriv,float *frame,float *grad,float *fm,
+    float *local_edge,float *local_deriv,float *harmonics,int *info,cudaStream_t stream);
+cudaError_t qa16_cuda_factor_qr8_r32(int count,const float *grad,float *qr,int *info,cudaStream_t stream);
+cudaError_t qa16_cuda_fit_qr8_r32(int count,int kind,const float *qr,const int *info,
+    const float *sigma,const float *normal,const float *frame,const float *fm,float *a,cudaStream_t stream);
+
 /* SLP stores coefficients (4,136,2,count), g first and d second.
  * normal(3,136,count) contains global unit normals. frame and fm come
  * from the SLP precomputation. Reuses one LU for both refined solves. */
