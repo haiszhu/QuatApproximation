@@ -1020,8 +1020,8 @@ static void dlpn_edge_gradients(int rows, const derivative_table *table, double 
     }
 }
 
-/* DLPnn stores the leading Cartesian components of each nodal field.
- * Prefix offsets for F, x,y,z, xx,xy,xz,yy,yz,zz give 3 + 8 + 12 maps.
+/* Second derivatives store the leading Cartesian components of each nodal field.
+ * Prefix offsets for F, x,y,z, xx,xy,xz,yy,yz,zz give 3 + 8 + 12 fields.
  * Linear terms still use all three components of every slot. */
 enum { DLPNN_SLOTS = 10, DLPNN_FIELDS = 23 };
 static const int dlpnn_offset[DLPNN_SLOTS + 1] = {
@@ -1029,10 +1029,9 @@ static const int dlpnn_offset[DLPNN_SLOTS + 1] = {
 };
 
 /* Build each high-degree coefficient tile once for the base field and
- * all its scaled derivatives. The four or ten slots share the fitted weights. */
-static inline void dlp_derivative_maps(int slots, int rows, const double *h, const derivative_table *table,
-                                       const qa16_arm_degree_block *block, const double *weights,
-                                       double *coef, double *map)
+ * its three scaled derivatives. All four slots share the fitted weights. */
+static void dlpn_high_map(int rows, const double *h, const derivative_table *table,
+                          const qa16_arm_degree_block *block, const double *weights, double *coef, double *map)
 {
     double unit[2][8 * NCOEFF];
     int degree[QA16_DLP_MODES];
@@ -1053,21 +1052,13 @@ static inline void dlp_derivative_maps(int slots, int rows, const double *h, con
             }
         }
         const int terms = top * top - 1 - DLP_LOW_WIDTH;
-        for (int axis = 0; axis < slots; ++axis) {
-            const int base = slots == DLPNN_SLOTS ? dlpnn_offset[axis] : 3 * axis;
-            const int width = slots == DLPNN_SLOTS ? dlpnn_offset[axis + 1] - base : 3;
-            for (int c = 0; c < width; ++c)
+        for (int axis = 0; axis < 4; ++axis) {
+            for (int c = 0; c < 3; ++c)
                 dlp_product(rows, 4, terms, h + (size_t)(axis * HWIDTH + DLP_LOW_WIDTH) * rows,
                             coef + DLP_LOW_WIDTH * 12 + c * 4, 12,
-                            map + (size_t)((base + c) * QA16_DLP_MODES + u) * rows, 0);
+                            map + (size_t)((3 * axis + c) * QA16_DLP_MODES + u) * rows, 0);
         }
     }
-}
-
-static void dlpn_high_map(int rows, const double *h, const derivative_table *table,
-                          const qa16_arm_degree_block *block, const double *weights, double *coef, double *map)
-{
-    dlp_derivative_maps(4, rows, h, table, block, weights, coef, map);
 }
 
 /* Displacement columns are packed as Re H_l^0..l followed by Im H_l^1..l. */
@@ -1380,166 +1371,6 @@ static inline double dlpnn_dot(const double *w, const double *f, int stride)
 static inline float64x2_t dlpnn_dot_pair(const float64x2_t *w, const float64x2_t *f)
 {
     return (w[0] * f[0] + w[1] * f[1]) + w[2] * f[2];
-}
-
-int qa16_arm_dlpnn_split_edge(int64_t m, int64_t nbd, const double *edge_basis, int64_t pitch,
-                              const double *low, const double *z, const qa16_arm_degree_block *block,
-                              const double *weights, const double *la, const double *mu, double *line, double *gas)
-{
-    enum { BATCH = QA16_DLP_BATCH, MODES = QA16_DLP_MODES, LOW = 8 * QA16_DLP_LOW,
-           COLS = 3 * BATCH, SLOTS = DLPNN_SLOTS };
-    enum { DX = 1, DY, DZ, DXX, DXY, DXZ, DYY, DYZ, DZZ };
-    if (nbd <= 0 || nbd > INT_MAX / HWIDTH - 11) return 1;
-    const int rows = ((int)nbd + 11) / 12 * 12;
-    const size_t stride = (size_t)HWIDTH * rows;
-    const size_t map_size = (size_t)DLPNN_FIELDS * MODES * rows;
-    const size_t size = SLOTS * stride + map_size + HWIDTH * COLS + (size_t)SLOTS * COLS * rows;
-    double *h = calloc(size, sizeof(double));
-    if (!h) return 1;
-    double *map = h + SLOTS * stride, *coef = map + map_size;
-    double *field = coef + HWIDTH * COLS;
-    derivative_table table;
-    derivative_constants(&table);
-    recover_harmonics_ld(nbd, edge_basis, &table, h, rows);
-    dlpn_edge_gradients(rows, &table, h);
-
-    /* Differentiate grad H_q/(q-1) once more for Hess H_q/((q-1)(q-2)).
-     * Seed grad H_1 explicitly. It also supplies the constant Hess H_2
-     * needed for the linear terms. Borrow map until the panel maps are built. */
-    const double scale[3] = {1.0, -sqrt(0.5), sqrt(0.5)};
-    const int slot[3][3] = {{DXX,DXY,DXZ}, {DXY,DYY,DYZ}, {DXZ,DYZ,DZZ}};
-    const int xslot[6] = {DX,DX,DX,DY,DY,DZ}, yslot[6] = {DX,DY,DZ,DY,DZ,DZ};
-    for (int i = 0; i < 3; ++i) {
-        double *grad = h + (1 + i) * stride;
-        for (int k = 0; k < rows; ++k) grad[i * rows + k] = scale[i];
-        memcpy(map, grad, stride * sizeof(double));
-        dlpn_edge_gradients(rows, &table, map);
-        for (int j = i; j < 3; ++j)
-            memcpy(h + slot[i][j] * stride, map + (1 + j) * stride, stride * sizeof(double));
-    }
-    dlp_derivative_maps(SLOTS, rows, h, &table, block, weights, coef, map);
-
-    /* Slots are value, x,y,z, xx,xy,xz,yy,yz,zz. After p derivatives,
-     * edge degrees q>p contribute to the nodal field. The 2p+1 modes
-     * at q=p give the constant field contracted with la instead of mu. */
-    const int first[4] = {0, 1, 4, SLOTS}, skip[3] = {0, 3, 8};
-    const int component_stride = BATCH * rows, field_stride = COLS * rows;
-    for (int64_t j0 = 0; j0 < m; j0 += BATCH) {
-        const int count = m - j0 < BATCH ? (int)(m - j0) : BATCH;
-        double linear[BATCH][SLOTS][3];
-        for (int pass = 0; pass < 3; ++pass) {
-            const int64_t offset = pass * pitch + j0;
-            const double *at = low + offset * LOW, *modes = z + offset * MODES;
-            coefficient_scan scan = {halfword_start(), scan_start()};
-            for (int t = 0; t < BATCH; t += 2)
-                for (int l = pass == 2 ? 3 : 2; l <= QA16_DLP_SPLIT; ++l)
-                    build_degree(l, at + t * LOW, at + (t + 1) * LOW, &table, coef + t, COLS, BATCH, &scan, 0);
-
-            const int k0 = skip[pass];
-            for (int s = first[pass]; s < first[pass + 1]; ++s) {
-                const int base = dlpnn_offset[s], width = dlpnn_offset[s + 1] - base;
-                double *out = field + s * field_stride;
-                const double *hs = h + s * stride;
-                dlp_product(rows, width * BATCH, DLP_LOW_WIDTH - k0, hs + k0 * rows, coef + k0 * COLS, COLS, out, 0);
-                for (int c = 0; c < width; ++c)
-                    dlp_product(rows, BATCH, MODES, map + (size_t)(base + c) * MODES * rows,
-                                modes, BATCH, out + c * component_stride, 1);
-                for (int t = 0; t < count; ++t) {
-                    if (!pass) {
-                        dlp_linear_terms(at + t * LOW, linear[t][0], gas + SLOTS * (j0 + t));
-                        continue;
-                    }
-                    for (int c = 0; c < 3; ++c) {
-                        double value = 0.0;
-                        for (int k = skip[pass - 1]; k < k0; ++k)
-                            value += coef[k * COLS + c * BATCH + t] * hs[k * rows];
-                        linear[t][s][c] = value;
-                    }
-                }
-            }
-        }
-
-        /* div F = 0 and its three derivatives recover four components.
-         * Each F_c is harmonic, so F_c,zz = -F_c,xx - F_c,yy. */
-        for (int p = 0; p < component_stride; p += 2) {
-#define LOAD_FIELD(s,c) vld1q_f64(field + (s) * field_stride + (c) * component_stride + p)
-#define STORE_FIELD(s,c,v) vst1q_f64(field + (s) * field_stride + (c) * component_stride + p, (v))
-            STORE_FIELD(DZ, 2, -(LOAD_FIELD(DX, 0) + LOAD_FIELD(DY, 1)));
-            STORE_FIELD(DXZ, 2, -(LOAD_FIELD(DXX, 0) + LOAD_FIELD(DXY, 1)));
-            STORE_FIELD(DYZ, 2, -(LOAD_FIELD(DXY, 0) + LOAD_FIELD(DYY, 1)));
-            const float64x2_t trace_xy = LOAD_FIELD(DXX, 2) + LOAD_FIELD(DYY, 2);
-            STORE_FIELD(DYZ, 1, trace_xy - LOAD_FIELD(DXZ, 0));
-            STORE_FIELD(DZZ, 0, -(LOAD_FIELD(DXX, 0) + LOAD_FIELD(DYY, 0)));
-            STORE_FIELD(DZZ, 1, -(LOAD_FIELD(DXX, 1) + LOAD_FIELD(DYY, 1)));
-            STORE_FIELD(DZZ, 2, -trace_xy);
-#undef STORE_FIELD
-#undef LOAD_FIELD
-        }
-
-        for (int t = 0; t < count; ++t) {
-            const int64_t j = j0 + t;
-            const double (*l)[3] = linear[t];
-            const double *la0 = la + 3 * SLOTS * j, *mu0 = mu + 3 * SLOTS * nbd * j;
-            double *g = gas + SLOTS * j;
-            double sums[6];
-            /* grad gas = -curl L. Differentiate the same identity for
-             * each Hessian component, keeping both diagonal cross terms. */
-            for (int v = 0; v < 3; ++v) {
-                const int a = (v + 1) % 3, b = (v + 2) % 3;
-                g[1 + v] = l[1 + b][a] - l[1 + a][b];
-                for (int u = 0; u <= v; ++u) {
-                    const int s = slot[u][v], x = 1 + u, y = 1 + v;
-                    g[s] = l[slot[u][b]][a] - l[slot[u][a]][b];
-                    sums[s - DXX] = dlpnn_dot(la0, l[s], 1) + dlpnn_dot(la0 + 3 * s, l[0], 1)
-                                  + dlpnn_dot(la0 + 3 * x, l[y], 1) + dlpnn_dot(la0 + 3 * y, l[x], 1);
-                }
-            }
-
-            /* Pair adjacent nodes. Transpose their weights into the same
-             * lanes as the fields, then reuse both across all six entries.
-             * Add the four product-rule terms in node order. */
-            int k = 0;
-            for (; k + 1 < nbd; k += 2) {
-                const double *w = mu0 + 3 * SLOTS * k, *f = field + t * rows + k;
-                float64x2_t vw[3 * SLOTS], vf[3 * SLOTS];
-                #pragma clang loop unroll(full)
-                for (int c = 0; c < 3 * SLOTS; c += 2) {
-                    const float64x2_t w0 = vld1q_f64(w + c), w1 = vld1q_f64(w + 3 * SLOTS + c);
-                    vw[c] = vzip1q_f64(w0, w1);
-                    vw[c + 1] = vzip2q_f64(w0, w1);
-                    vf[c] = vld1q_f64(f + c * component_stride);
-                    vf[c + 1] = vld1q_f64(f + (c + 1) * component_stride);
-                }
-                #pragma clang loop unroll(full)
-                for (int q = 0; q < 6; ++q) {
-                    const int s = DXX + q, x = xslot[q], y = yslot[q];
-                    const float64x2_t a = dlpnn_dot_pair(vw, vf + 3 * s);
-                    const float64x2_t b = dlpnn_dot_pair(vw + 3 * s, vf);
-                    const float64x2_t c = dlpnn_dot_pair(vw + 3 * x, vf + 3 * y);
-                    const float64x2_t d = dlpnn_dot_pair(vw + 3 * y, vf + 3 * x);
-                    for (int lane = 0; lane < 2; ++lane) {
-                        sums[q] += a[lane];
-                        sums[q] += b[lane];
-                        sums[q] += c[lane];
-                        sums[q] += d[lane];
-                    }
-                }
-            }
-            if (k < nbd) {
-                const double *w = mu0 + 3 * SLOTS * k, *f = field + t * rows + k;
-                for (int q = 0; q < 6; ++q) {
-                    const int s = DXX + q, x = xslot[q], y = yslot[q];
-                    sums[q] += dlpnn_dot(w, f + s * field_stride, component_stride);
-                    sums[q] += dlpnn_dot(w + 3 * s, f, component_stride);
-                    sums[q] += dlpnn_dot(w + 3 * x, f + y * field_stride, component_stride);
-                    sums[q] += dlpnn_dot(w + 3 * y, f + x * field_stride, component_stride);
-                }
-            }
-            memcpy(line + 6 * j, sums, sizeof(sums));
-        }
-    }
-    free(h);
-    return 0;
 }
 
 /* Returns 0 after writing g1 and g3, or 1 without a usable result when any

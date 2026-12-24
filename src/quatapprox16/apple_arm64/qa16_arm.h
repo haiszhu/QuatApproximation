@@ -64,15 +64,11 @@ int qa16_arm_dlpn_translate_edge_ssq(int64_t m, const double *tx, int64_t nbd, c
                                      const int64_t *ssq_id, const double *ssq_weights,
                                      const double *ssq_linear, double *ssq_sum);
 
-/* DLPnn on NEON. la(3,0:9,m) and mu(3,0:9,nbd,m) weight the linear
- * and higher fields. line(6,m) is ordered xx,xy,xz,yy,yz,zz. gas(0:9,m)
- * holds the angular coefficient, its gradient and its Hessian. */
-int qa16_arm_dlpnn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *edge_basis,
-                                  const double *a, const double *la, const double *mu, double *line, double *gas);
-
 /* Stokes DLP traction. fit(5,136,4) contains F, eta.F and the tangential quaternion.
  * For local normal a, line(3,m) = H_line a and sym_jac_a(3,m) = (J+J^T)a.
- * trace and sym_jac_a include angular terms. gas retains DLPnn ordering. */
+ * la(3,0:9,m) and mu(3,0:9,nbd,m) weight the linear and higher fields.
+ * trace and sym_jac_a include angular terms. gas(0:9,m) holds the angular
+ * coefficient, its gradient and its Hessian in xx,xy,xz,yy,yz,zz order. */
 int qa16_arm_sto_dlpn_translate_edge(int64_t m, const double *tx, const double *normal, int64_t nbd,
                                     const double *edge_basis, const double *fit, const double *la,
                                     const double *mu, const double *omega, const double *gradomega,
@@ -130,10 +126,6 @@ int qa16_arm_dlpn_split_edge(int64_t m, const double *tx, int64_t nbd, const dou
                              const double *ssq_linear, double *ssq_sum,
                              const qa16_arm_dlpn_batch *batches);
 
-int qa16_arm_dlpnn_split_edge(int64_t m, int64_t nbd, const double *edge_basis, int64_t pitch,
-                              const double *low, const double *z, const qa16_arm_degree_block *block,
-                              const double *weights, const double *la, const double *mu, double *line, double *gas);
-
 int qa16_arm_slpn_split_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
                              const double *dsxbd, const double *edge_basis, const double *low, const double *z,
                              const qa16_arm_degree_block *block, const double *weights,
@@ -159,8 +151,6 @@ void qa16_arm_omegasdlp(int64_t m, const double *tx, const double *moments, doub
 void qa16_arm_dlpn_backward(int64_t m, const double *tx, const double *moments, double *rows);
 /* Ten complex moment sets (4,153,0:9,m) to six real rows (m,136,4,6). */
 void qa16_arm_dlpnn_backward(int64_t m, const double *tx, const double *moments, double *rows);
-void qa16_arm_dlpnn_backward_grad(int64_t m, const double *tx, const double *moments,
-                                  double *rows, double *gradient);
 /* Seven complex moment sets (4,153,0:6,m) to H a and grad, each (m,136,4,3). */
 void qa16_arm_sto_dlpn_backward(int64_t m, const double *tx, const double *normal,
                                const double *moments, double *rows, double *gradient);

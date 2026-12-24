@@ -3,6 +3,7 @@ module quaternion_density_fit_mod
   use, intrinsic :: ieee_arithmetic, only: ieee_fma
   use local_expansion_translation_mod, only: qa16_solid_harmonics_r64
   use quaternion_lu_mod, only: quaternion_factor, quaternion_solve_adjoint, quaternion_solve
+  use quaternion_gmres_mod, only: quaternion_gmres_quadratic, quaternion_gmres_quadratic_slpn
 #ifdef QUATAPPROX16_APPLE_ARM64
   use qa16_arm_mod, only: qa16_arm_compensated_residual, qa16_arm_build_matrix
 #elif defined(QUATAPPROX16_LINUX_X86)
@@ -10,7 +11,7 @@ module quaternion_density_fit_mod
 #endif
   implicit none
   private
-  public :: qa16_lap3ddlp_fit_r64, qa16_lap3ddlp_build_matrix_r64
+  public :: qa16_lap3ddlp_fit_r64, qa16_lap3ddlp_build_matrix_r64, qa16_lap3d_fit_density_r64
 
   integer, parameter :: nsource=136, nterms=16, nmodes=(nterms+1)**2
   integer(int32), parameter :: nfit=4*nsource
@@ -174,6 +175,105 @@ contains
          error stop 'quatapprox16: the batched fit is the transposed solve of sigma(m,136,4)'
     a=sigma
     call quaternion_solve(nsource,size(sigma,1),lu,pivots,a)
+  end subroutine
+
+  ! Fit Q*a=density for one patch, Q being md's quaternion matrix. With slp, d
+  ! returns that fit and a the fit of -fm*d. Linux x86 solves with the LU of Q,
+  ! and so does every platform when regular is false. Otherwise GMRES is tried
+  ! on nearly flat patches, with the adjoint LU as the fallback. corner and sx
+  ! are the vertices and nodes in the patch frame, whose map from the
+  ! equilateral simplex is upper triangular. scalar means density(:,2:4)=0.
+  subroutine qa16_lap3d_fit_density_r64(md,density,scalar,regular,slp,corner,sx,refxy,poly2,zref_inv,dxi,deta, &
+                                        fm,lu,pivots,d,a,info)
+    real(real64), intent(in) :: md(nfit,nfit), density(nsource,4), corner(3,3), sx(3,nsource)
+    logical, intent(in) :: scalar, regular, slp
+    real(real64), intent(in) :: refxy(2,nsource), poly2(nsource,6), zref_inv(nsource,nsource)
+    real(real64), intent(in) :: dxi(nsource,nsource), deta(nsource,nsource), fm(nsource,nsource)
+    real(real64), intent(out) :: lu(nsource,nsource,4), a(4,nsource)
+    real(real64), intent(inout) :: d(4,nsource)
+    integer, intent(out) :: pivots(nsource), info
+#ifdef QUATAPPROX16_LINUX_X86
+    logical, parameter :: use_gmres=.false.
+#else
+    logical, parameter :: use_gmres=.true.
+#endif
+    real(real64), parameter :: eps_max=0.15_real64, tail_max=0.010_real64, tol=1.e-14_real64
+    integer, parameter :: cap=32
+    real(real64) :: rhs(nsource,4), disp(3,nsource), delta2(3,nsource), ainv(2,2), aff(2,2), proj(3,6)
+    real(real64) :: smin, smax, eps, tail, damping, relres, x, y, z
+    integer :: ncorr, steps, fit_info, k, i
+    logical :: forward, try_gmres, factored
+    external :: dgemm
+
+    info=0
+    forward=.not.(use_gmres.and.regular)
+    try_gmres=.false.
+    if (.not.forward) then
+      x=(2*corner(1,1)-corner(1,2)-corner(1,3))/3
+      y=(corner(1,2)-corner(1,3))/sqrt(3._real64)
+      z=(corner(2,2)-corner(2,3))/sqrt(3._real64)
+      smax=(hypot(x+z,y)+hypot(x-z,y))/2
+      if (x>0.and.z>0.and.smax>0) then
+        smin=x*z/smax
+        aff=reshape([x,0._real64,y,z],[2,2])
+        disp=sx
+        disp(:2,:)=disp(:2,:)-matmul(aff,refxy)
+        eps=sqrt(maxval(sum(disp**2,dim=1)))/smin
+        if (eps<=eps_max) then
+          proj=matmul(disp,poly2)
+          delta2=matmul(proj,transpose(poly2))
+          tail=sqrt(maxval(sum((disp-delta2)**2,dim=1)))/smin
+          if (tail<=tail_max) then
+            ainv=reshape([1/x,0._real64,-y/(x*z),1/z],[2,2])
+            if (eps<0.078_real64) then
+              ncorr=merge(0,1,eps<1.e-13_real64)
+              damping=1/(1+49*eps**2)
+            else
+              ncorr=2
+              damping=0.5_real64/(1+16*eps**2)
+            end if
+            try_gmres=.true.
+          end if
+        end if
+      end if
+    end if
+
+    rhs=density
+    factored=.false.
+    do k=1,merge(2,1,slp)
+      if (k==2) then
+        d=a
+        call dgemm('N','T',nsource,4,nsource,-1._real64,fm,nsource,d,4,0._real64,rhs,nsource)
+      end if
+      if (try_gmres) then
+        if (scalar) then
+          call quaternion_gmres_quadratic(md,rhs,a,zref_inv,dxi,deta,ainv,delta2,damping,ncorr,tol,cap,steps,relres,fit_info)
+        else
+          call quaternion_gmres_quadratic_slpn(md,rhs,a,zref_inv,dxi,deta,ainv,delta2,damping,ncorr,tol,cap,steps,relres,fit_info)
+        end if
+        if (fit_info==0) cycle
+        try_gmres=.false.
+      end if
+      if (.not.factored) then
+        lu(:,:,1)=0
+        do i=1,3
+          if (forward) then
+            lu(:,:,i+1)=md(i*nsource+1:(i+1)*nsource,:nsource)
+          else
+            lu(:,:,i+1)=-transpose(md(i*nsource+1:(i+1)*nsource,:nsource))
+          end if
+        end do
+        call quaternion_factor(nsource,lu,pivots,info)
+        if (info/=0) return
+        factored=.true.
+      end if
+      if (forward) then
+        call quaternion_solve(nsource,1,lu,pivots,rhs)
+        a=transpose(rhs)
+      else
+        call fit_quaternion(md,rhs,a,lu,pivots)
+      end if
+    end do
   end subroutine
 
 end module

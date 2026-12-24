@@ -54,14 +54,12 @@ int qa16_x86_dlpn_translate_edge(int64_t m, const double *tx, int64_t nbd, const
                                  double *g3, double *g5, double *gas, double complex *work, double *f0,
                                  const int64_t *ssq_id, const double *ssq_weights, const double *ssq_linear,
                                  double *ssq_sum);
-int qa16_x86_dlpnn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *basis,
-                                  const double *a, const double *la, const double *mu, double *line, double *gas);
 void qa16_x86_omegasdlp(int64_t m, const double *tx, const double complex *moments, double *omega,
                        int32_t slp, int32_t gradient);
 
 void qa16_x86_adjoint_update(int32_t n, int32_t first, int32_t count, const double *column,
                              const double *rhs, double *value);
-int32_t qa16_x86_quaternion_factor(int32_t n, double *lu, int32_t *pivots, int32_t block_size);
+int32_t qa16_x86_quaternion_factor(int32_t n, double *lu, int32_t *pivots);
 void qa16_x86_quaternion_leaf(int32_t n, int32_t nrhs, int32_t first, int32_t last,
                              const double *lu, double *rhs, const double *inverse);
 void qa16_x86_quaternion_solve(int32_t n, int32_t nrhs, const double *lu, const int32_t *pivots,

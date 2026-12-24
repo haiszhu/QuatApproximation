@@ -12,7 +12,7 @@ module qa16_arm_mod
   public :: qa16_arm_edge_harmonics, qa16_arm_dlp_edge_moments
   public :: qa16_arm_dlp_translate_edge, qa16_arm_dlp_edge_translate
   public :: qa16_arm_dlpn_translate_edge, qa16_arm_dlpn_backward
-  public :: qa16_arm_dlpnn_translate_edge, qa16_arm_dlpnn_backward, qa16_arm_dlpnn_backward_grad
+  public :: qa16_arm_dlpnn_backward
   public :: qa16_arm_sto_dlpn_translate_edge, qa16_arm_sto_dlpn_backward
   public :: qa16_arm_slpn_translate_edge
   public :: qa16_arm_slp_translate_edge, qa16_arm_slp_edge_translate
@@ -44,14 +44,6 @@ module qa16_arm_mod
       integer(c_int64_t), intent(in), optional :: ssq_id(*)
       real(c_double), intent(in), optional :: ssq_weights(*), ssq_linear(*)
       complex(c_double_complex), intent(out) :: work(*)
-    end function
-
-    integer(c_int) function qa16_arm_dlpnn_translate_edge(m,tx,nbd,edge_basis,a,la,mu,line,gas) &
-         bind(C,name='qa16_arm_dlpnn_translate_edge')
-      import :: c_int, c_int64_t, c_double
-      integer(c_int64_t), value :: m, nbd
-      real(c_double), intent(in) :: tx(*), edge_basis(*), a(*), la(*), mu(*)
-      real(c_double), intent(out) :: line(*), gas(*)
     end function
 
     integer(c_int) function qa16_arm_sto_dlpn_translate_edge(m,tx,normal,nbd,edge_basis,fit,la,mu,omega,gradomega, &
@@ -169,14 +161,6 @@ module qa16_arm_mod
       real(c_double), intent(in) :: tx(*)
       complex(c_double_complex), intent(in) :: moments(*)
       real(c_double), intent(out) :: rows(*)
-    end subroutine
-
-    subroutine qa16_arm_dlpnn_backward_grad(m,tx,moments,rows,gradient) bind(C,name='qa16_arm_dlpnn_backward_grad')
-      import :: c_int64_t, c_double, c_double_complex
-      integer(c_int64_t), value :: m
-      real(c_double), intent(in) :: tx(*)
-      complex(c_double_complex), intent(in) :: moments(*)
-      real(c_double), intent(out) :: rows(*), gradient(*)
     end subroutine
 
     subroutine qa16_arm_sto_dlpn_backward(m,tx,normal,moments,rows,gradient) bind(C,name='qa16_arm_sto_dlpn_backward')

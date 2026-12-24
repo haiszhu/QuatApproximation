@@ -102,19 +102,11 @@ std::vector<Row> compose(const std::vector<Row> &raw)
     return result;
 }
 
-// Combine the two Green identity terms before projecting on edge nodes.
-// The first field is grad(g) - phi(d). The second is grad(d). The constant
-// translation row of d subtracts from the tangent term and adds to Omega.
-std::vector<Row> slp_rows(std::vector<Row> rows)
+// The translated values of d enter the first SLP field. Call
+// add(field row, translated row, sign) for each of them.
+template<class F> void slp_values(F add)
 {
-    const auto raw=translation(true);
-    auto grad=compose(raw);
-    rows.resize(slp_fields);
-    for(int k=0;k<fields;++k) rows[slp_grad+k]=std::move(grad[k]);
-    auto add=[&](int dst,int src,double sign) {
-        for(auto t:raw[src]) rows[dst].push_back({t.index,t.mode,sign*t.factor});
-    };
-    add(3,ar,1);
+    add(3,int(ar),1);
     for(int c=0;c<3;++c) add(c,br+2*c,-1);
     for(int l=1;l<=16;++l) for(int p=0;p<=l;++p) {
         const int row=8*(l*(l+1)/2+l-p);
@@ -124,6 +116,20 @@ std::vector<Row> slp_rows(std::vector<Row> rows)
             if(p) add(4+3*(k+1)+c,row+bi+2*c,-1);
         }
     }
+}
+
+// Combine the two Green identity terms before projecting on edge nodes.
+// The first field is grad(g) - phi(d). The second is grad(d). The constant
+// translation row of d subtracts from the tangent term and adds to Omega.
+std::vector<Row> slp_rows(std::vector<Row> rows)
+{
+    const auto raw=translation(true);
+    auto grad=compose(raw);
+    rows.resize(slp_fields);
+    for(int k=0;k<fields;++k) rows[slp_grad+k]=std::move(grad[k]);
+    slp_values([&](int dst,int src,double sign) {
+        for(auto t:raw[src]) rows[dst].push_back({t.index,t.mode,sign*t.factor});
+    });
     return rows;
 }
 
@@ -148,12 +154,10 @@ std::vector<Row> slpn_rows(std::vector<Row> rows)
     return result;
 }
 
-Map make_map(bool slp,bool slpn)
+// Coefficients of the recurrence in displacement().
+std::array<double2,153> recurrence()
 {
-    Map map;
-    auto rows=compose(translation(false));
-    if(slp) rows=slp_rows(std::move(rows));
-    if(slpn) rows=slpn_rows(std::move(rows));
+    std::array<double2,153> table{};
     double diag=1;
     for(int p=0;p<=16;++p) {
         if(p) diag*=std::sqrt(double(2*p-1)/(2*p));
@@ -161,9 +165,19 @@ Map make_map(bool slp,bool slpn)
             const double den=std::sqrt(double((n-p)*(n+p)));
             const double a=n==p ? diag : (2*n-1)/den;
             const double b=n<=p+1 ? 0.0 : std::sqrt(double((n+p-1)*(n-p-1)))/den;
-            map.recurrence[n*(n+1)/2+p]=make_double2(a,b);
+            table[n*(n+1)/2+p]=make_double2(a,b);
         }
     }
+    return table;
+}
+
+Map make_map(bool slp,bool slpn)
+{
+    Map map;
+    auto rows=compose(translation(false));
+    if(slp) rows=slp_rows(std::move(rows));
+    if(slpn) rows=slpn_rows(std::move(rows));
+    map.recurrence=recurrence();
     // A group of 32 consecutive rows shares an inner dimension. Higher
     // output degrees need fewer displacement harmonics. Interleave rows
     // for coalesced warp reads and pad the final group with zero weights.

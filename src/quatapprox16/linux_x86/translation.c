@@ -1,10 +1,6 @@
-#include "qa16_x86.h"
 #include <assert.h>
-#include <immintrin.h>
-#include <math.h>
-#include <pthread.h>
-#include <stdlib.h>
-#include <string.h>
+#include "../edge_panel.h"
+#include "qa16_x86.h"
 
 extern void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
                    const double *, const int *, const double *, const int *, const double *, double *, const int *);
@@ -23,130 +19,6 @@ static void pack_translation(int size, const double *re, const double *im, doubl
         _mm256_storeu_pd(pairs+2*i+4, _mm256_permute2f128_pd(even, odd, 0x31));
     }
     for (; i < size; ++i) out[i] = CMPLX(re[i], im[i]);
-}
-
-enum { ORDER = 16, SOURCES = 136, COEFFICIENTS = 153, OMEGA_TERMS = 7380 };
-
-typedef struct {
-    uint16_t source, mode, degree;
-    double real[2], imag[2];  /* DLP and SLP factors, including branch signs. */
-} omega_term;
-
-typedef struct {
-    int start, end, complex_moment;
-} omega_row;
-
-static omega_term terms[OMEGA_TERMS];
-static omega_row rows[COEFFICIENTS];
-static double dlp_row_factor[COEFFICIENTS], dlp_mode_factor[COEFFICIENTS], dlp_col_factor[SOURCES];
-static double slp_row_factor[COEFFICIENTS], slp_col_factor[SOURCES];
-static pthread_once_t omega_tables_once = PTHREAD_ONCE_INIT;
-
-static int harmonic_index(int degree, int order)
-{
-    return degree*(degree+1)/2+order;
-}
-
-/* The sparse transpose of locloc_tables. The two branches share the mode
- * indices but have different conjugation signs. The ratios are evaluated
- * in the same order as in the direct translation. */
-static void make_omega_tables(void)
-{
-    double factorial[2*ORDER+1] = {1}, sqrt_factorial[2*ORDER+1] = {1};
-    double anm[ORDER+1][2*ORDER+1];
-    for (int d = 1; d <= 2*ORDER; ++d) {
-        factorial[d] = factorial[d-1]*d;
-        sqrt_factorial[d] = sqrt_factorial[d-1]*sqrt(d);
-    }
-    for (int n = 0; n <= ORDER; ++n)
-        for (int p = -n; p <= n; ++p)
-            anm[n][p+ORDER] = (n%2 ? -1.0 : 1.0)/(sqrt_factorial[n-p]*sqrt_factorial[n+p]);
-
-    // Row, mode and column normalizations for backward translations.
-    for (int n = 0; n <= ORDER; ++n)
-        for (int p = 0; p <= n; ++p) {
-            const double a = anm[n][p+ORDER];
-            dlp_row_factor[harmonic_index(n,n-p)] = a*(n > 1 ? factorial[n-2] : 1.0);
-            slp_row_factor[harmonic_index(n,n-p)] = a*(n ? factorial[n-1] : 1.0);
-            dlp_mode_factor[harmonic_index(n,p)] = fabs(a)*factorial[n];
-            if (p) {
-                dlp_col_factor[n*(n-1)/2+p-1] = 1.0/(a*factorial[n-1]);
-                slp_col_factor[n*(n-1)/2+p-1] = 1.0/(a*factorial[n]);
-            }
-        }
-    int entry = 0;
-    for (int l = 0; l <= ORDER; ++l) {
-        for (int k = -l; k <= 0; ++k) {
-            const int row = harmonic_index(l,l+k);
-            rows[row].start = entry;
-            rows[row].complex_moment = k != 0;
-            for (int n = l; n <= ORDER; ++n) {
-                const int d = n-l;
-                const double ratio[2] = {
-                    l > 1 ? factorial[l-2]*factorial[d]/factorial[n-1] : 1.0,
-                    l > 0 ? factorial[l-1]*factorial[d]/factorial[n] : 1.0
-                };
-                for (int branch = 0; branch < 2; ++branch) {
-                    if (branch && !k) break;
-                    const int q = branch ? -k : k;
-                    for (int p = 1; p <= n; ++p) {
-                        const int order = p-q, abs_order = order < 0 ? -order : order;
-                        if (abs_order > d) continue;
-                        const int parity = (p-abs_order-(q < 0 ? -q : q))/2+n+l;
-                        const double factor = (parity%2 ? -1.0 : 1.0)*anm[d][order+ORDER]*anm[l][q+ORDER]/anm[n][p+ORDER];
-                        omega_term *term = terms+entry++;
-                        term->source = n*(n-1)/2+p-1;
-                        term->mode = harmonic_index(d,abs_order);
-                        term->degree = d;
-                        for (int slp = 0; slp < 2; ++slp) {
-                            const double weight = factor*ratio[slp];
-                            term->real[slp] = branch ? -weight : weight;
-                            term->imag[slp] = branch && order < 0 ? -weight : weight;
-                        }
-                    }
-                }
-            }
-            rows[row].end = entry;
-        }
-    }
-}
-
-enum { CHUNK = 64, SPLIT = 4, MODES = (ORDER-SPLIT)*(ORDER-SPLIT), ROWS = 4*COEFFICIENTS };
-
-/* Each block of displacement modes ends at the highest translated
- * degree needed by its first mode. Store real and imaginary rows apart. */
-enum { MODE_TILE = 8 };
-typedef struct { int re, im, top; } mode_block;
-
-static void translation_weights(const double *a, int slp, int ld, double *wr, double *wi, double complex *at,
-                                const mode_block *block)
-{
-    pthread_once(&omega_tables_once,make_omega_tables);
-    /* Read the same sparse coefficients as the reverse translation.
-     * J negates the vector part. Im(H) gives Re(at), Re(H) gives Im(at). */
-    for (int row = 1-slp; row < COEFFICIENTS; ++row) {
-        const omega_row range = rows[row];
-        for (int i = range.start; i < range.end; ++i) {
-            const omega_term *t = terms+i;
-            const int d = t->degree, p = t->mode-harmonic_index(d,0);
-            for (int c = 0; c < 4; ++c) {
-                const int r = 4*row+c;
-                const double x = c ? -a[4*t->source+c] : a[4*t->source];
-                if (r < ld) {
-                    if (p) wr[(t->mode-d-1)*ld+r] += t->imag[slp]*x;
-                    if (range.complex_moment) wi[t->mode*ld+r] += t->real[slp]*x;
-                } else if (block) {
-                    double *w = (double *)at;
-                    const int u = d*d+p, v = u+d;
-                    if (p) w[block[v].re+r*MODE_TILE] += t->imag[slp]*x;
-                    if (range.complex_moment) w[block[u].im+r*MODE_TILE] += t->real[slp]*x;
-                } else {
-                    if (p) at[(d*d+d+p)*ROWS+r] += t->imag[slp]*x;
-                    if (range.complex_moment) at[(d*d+p)*ROWS+r] += I*(t->real[slp]*x);
-                }
-            }
-        }
-    }
 }
 
 static void degree_products(int columns, int slp, int last, int ld, const double *wr, const double *wi,
@@ -222,90 +94,6 @@ void qa16_x86_translate(int64_t m, const double *tx, const double *a, double com
 
 /* Fused Laplace apply. A panel owns the degree 5:16 maps, one set of
  * translation weights per fit, and scratch for one batch of targets. */
-#pragma GCC push_options
-#pragma GCC target("avx2,fma")
-/* Every vector holds four targets at one mode, component or edge node.
- * The basis, weights and high-degree maps are constant across the panel. */
-typedef __m256d_u vec;
-/* Four rows by three vectors leave four YMM registers for the three
- * inputs and one broadcast weight alongside twelve FMA accumulators. */
-enum { TILE_ROWS = 4, GROUPS = 3, BATCH = 4*GROUPS };
-
-enum { RADIAL = (ORDER-SPLIT+1)*(ORDER-SPLIT+1), LOW = 4*(SPLIT+1)*(SPLIT+2)/2, LOW_H = SPLIT*SPLIT-1, H = ORDER*ORDER-1,
-       LOW_VALUES = LOW/4-1, WEIGHTS = 2*LOW*SOURCES };
-enum { DX = 1, DY, DZ, DXX, DXY, DXZ, DYY, DYZ, DZZ };
-static const int hessian[3][3] = {{DXX,DXY,DXZ}, {DXY,DYY,DYZ}, {DXZ,DYZ,DZZ}};
-/* Cumulative counts of independent DLPnn fields in value, gradient and Hessian order. */
-static const int offsets[] = {0,3,6,9,11,14,17,19,22,23,23};
-
-typedef struct {
-    int rows, slots, fields, slp;
-    double dz[H], up[H], down[H];
-    int32_t ri[SOURCES-1], ii[SOURCES-1];
-    double *storage, *weights, *basis, *map, *scratch;
-    vec *field, *linear, *modes, *uv;
-    const double *values;
-    double *projected;
-} edge_panel;
-
-/* Recover the regular harmonics from the supplied x derivatives. For the
- * derivative passes build grad H_q/(q-1) and Hess H_q/((q-1)(q-2)).
- * The degree-one seeds also give the constant part of each derivative. */
-static void edge_basis(edge_panel *p, const double *edge, int nbd)
-{
-    const int n = p->rows;
-    for (int l = 2; l <= ORDER; ++l) {
-        for (int k = 0; k <= l; ++k) {
-            const int t = (ORDER-1)*k+l-2;
-            p->dz[t] = sqrt((l-k)*(l+k));
-            p->up[t] = 0.5*sqrt((l-k)*(l-k-1));
-            p->down[t] = 0.5*sqrt((l+k)*(l+k-1));
-            if (k == l) continue;
-            const int src = harmonic_index(l,l-k)-3;
-            const int h = harmonic_index(l-1,l-1-k)-1;
-            const int real = (l-1)*(l-1)+(k ? 2*k-1 : 0);
-            p->ri[h] = real;
-            p->ii[h] = k ? real+1 : 0;
-            for (int j = 0; j < nbd; ++j) {
-                p->basis[(real-1)*n+j] = edge[src*n+j]/p->dz[t];
-                if (k) p->basis[real*n+j] = edge[(src+150)*n+j]/p->dz[t];
-            }
-        }
-    }
-    if (p->slots == 1) return;
-    const double seed[3] = {1, -sqrt(0.5), sqrt(0.5)};
-    for (int c = 0; c < 3; ++c)
-        for (int i = 0; i < n; ++i) p->basis[((c+1)*H+c)*n+i] = seed[c];
-    for (int parent = 0; parent <= (p->slots == 10 ? 3 : 0); ++parent) {
-        const double *src = p->basis+parent*H*n;
-        for (int axis = parent ? parent-1 : 0; axis < 3; ++axis) {
-            const int child = parent ? hessian[parent-1][axis] : axis+1;
-            for (int l = 2; l < ORDER; ++l) {
-                const double scale = 1.0/(l-1);
-                const double *prev = src+((l-1)*(l-1)-1)*n;
-                for (int k = 0; k <= 2*l; ++k) {
-                    const int q = (k+1)/2, t = (ORDER-1)*q+l-2;
-                    double *dst = p->basis+(child*H+l*l+k-1)*n;
-                    if (!axis) {
-                        if (q < l)
-                            for (int i = 0; i < n; ++i) dst[i] = scale*p->dz[t]*prev[k*n+i];
-                        continue;
-                    }
-                    const int im = k && !(k%2), part = axis == 1 ? im : !im;
-                    if (q+1 < l) {
-                        const double a = scale*p->up[t]*(q ? 1 : 2)*(axis == 2 && !im ? -1 : 1);
-                        for (int i = 0; i < n; ++i) dst[i] = a*prev[(2*q+1+part)*n+i];
-                    }
-                    if (q > 1 || (q == 1 && !part)) {
-                        const double b = scale*p->down[t]*(axis == 1 || !im ? -1 : 1);
-                        const int col = q == 1 ? 0 : 2*q-3+part;
-                        for (int i = 0; i < n; ++i) dst[i] += b*prev[col*n+i];
-                    }
-                }
-            }
-        }
-    }
-}
 
 void qa16_x86_edge_harmonics(int64_t nbd, const double *edge, double *harmonics)
 {
@@ -313,18 +101,15 @@ void qa16_x86_edge_harmonics(int64_t nbd, const double *edge, double *harmonics)
     edge_basis(&panel,edge,(int)nbd);
 }
 
-static void edge_coefficients(const edge_panel *p, const vec *re, const vec *im, vec *coef,
-                              int first, int top, int groups);
-
 static int prepare_panel(edge_panel *p, int64_t nbd, const double *edge, const double *a,
                          int slots, int fields, const double *values, const double *g)
 {
     if (nbd < 0 || nbd > INT32_MAX/(30*H)) return 1;
     const int n = nbd ? (int)nbd : 1, slp = g != NULL;
-    const int maps = slots == 10 ? offsets[10] : fields*slots+3*slp;
+    const int maps = fields*slots+3*slp;
     /* Each mode has at least LOW real and imaginary rows. Reuse this
      * scratch for the target batches once the maps are complete. */
-    _Static_assert(2*MODES*LOW >= BATCH*(2*SOURCES+RADIAL+2*LOW+4*LOW_H+40+3+6*LOW_VALUES),
+    _Static_assert(2*MODES*LOW >= BATCH*(2*SOURCES+RADIAL+2*LOW+4*LOW_H+16+3+6*LOW_VALUES),
                    "insufficient translation scratch");
     mode_block block[MODES];
     int used = 0;
@@ -377,11 +162,9 @@ static int prepare_panel(edge_panel *p, int64_t nbd, const double *edge, const d
             const int top = block[u].top, k = top*top-1-LOW_H;
             const vec *re = (const vec *)(p->scratch+block[u].re);
             const vec *im = (const vec *)(p->scratch+block[u].im);
-            edge_coefficients(p,re,im,(vec *)coef,SPLIT+1,top,MODE_TILE/4);
+            edge_coefficients(p,re,im,(vec *)coef,SPLIT+1,top,MODE_TILE/4,1);
             for (int s = 0; s < slots+value_fit; ++s) {
-                const int start = slots == 10 ? offsets[s] : s*fields;
-                const int width = slots == 10 ? offsets[s+1]-start : fields;
-                if (!width) continue;
+                const int start = s*fields;
                 if (s == slots) {
                     /* SLP needs grad(g) - value(d). Read the three vector
                      * components directly, skipping each scalar component. */
@@ -393,13 +176,13 @@ static int prepare_panel(edge_panel *p, int64_t nbd, const double *edge, const d
                                &n,v+(LOW+1)*MODE_TILE,&ld,part ? &one : &zero,tmp,&n);
                     }
                 } else {
-                    const int count = width*MODE_TILE;
+                    const int count = fields*MODE_TILE;
                     dgemm_("N","T",&n,&count,&k,&one,p->basis+(s*H+LOW_H)*n,&n,
                            coef+LOW_H*cols,&cols,&zero,tmp,&n);
                 }
                 /* Keep the DLPn Jacobian column-major for dlpn_project_maps.
                  * The other complete tiles feed the 4 x 12 AVX2 product. */
-                for (int c = 0; c < width; ++c) {
+                for (int c = 0; c < fields; ++c) {
                     double *map = p->map+(fit*3+start+c)*MODES*n;
                     const double *src = tmp+c*MODE_TILE*n;
                     if (n % TILE_ROWS || (slots == 4 && s > 0)) {
@@ -420,34 +203,6 @@ static int prepare_panel(edge_panel *p, int64_t nbd, const double *edge, const d
     return 0;
 }
 
-/* A is column-major. X and Y have the target index innermost. Broadcast
- * each weight across the same groups of four targets for every term. */
-static void target_product(int rows, int terms, const double *restrict a, int ld,
-                           const vec *restrict x, vec *restrict out, int add)
-{
-    for (int i = 0; i < rows; i += TILE_ROWS) {
-        const int valid = rows-i < TILE_ROWS ? rows-i : TILE_ROWS;
-        vec sum[TILE_ROWS][GROUPS] = {0};
-        for (int k = 0; k < terms; ++k) {
-            const double *w = a+i+k*ld;
-            vec z[GROUPS];
-            for (int t = 0; t < GROUPS; ++t) z[t] = x[k*GROUPS+t];
-            for (int r = 0; r < TILE_ROWS; ++r) {
-                const vec v = _mm256_set1_pd(w[r < valid ? r : 0]);
-                for (int t = 0; t < GROUPS; ++t)
-                    sum[r][t] = _mm256_fmadd_pd(v,z[t],sum[r][t]);
-            }
-        }
-        for (int r = 0; r < valid; ++r)
-            for (int t = 0; t < GROUPS; ++t) {
-                vec *y = out+(i+r)*GROUPS+t;
-                if (add == 0) *y = sum[r][t];
-                else if (add > 0) *y += sum[r][t];
-                else *y -= sum[r][t];
-            }
-    }
-}
-
 /* Translate the first four degrees, leaving real and imaginary parts
  * separate. Degree zero contributes only to the SLP normal-density fit. */
 static void low_products(const double *w, int first, const vec *hr, const vec *hi, vec *re, vec *im)
@@ -459,76 +214,16 @@ static void low_products(const double *w, int first, const vec *hr, const vec *h
     }
 }
 
-/* Differentiate degree l into the real harmonics of degree l-1.
- * Low degrees use separate fields. High degrees place the three or
- * four fields side by side for a single edge projection. */
-static void edge_coefficients(const edge_panel *p, const vec *re, const vec *im, vec *coef,
-                              int first, int top, int groups)
-{
-    memset(coef,0,p->fields*(top*top-1)*groups*sizeof(vec));
-    const int high = first > SPLIT;
-    const int pitch = high ? p->fields*groups : groups;
-    const int stride = high ? groups : LOW_H*groups;
-    for (int l = first; l <= top; ++l) {
-        for (int q = 0; q <= l; ++q) {
-            const int pos = 4*harmonic_index(l,l-q)*groups;
-            const int h = harmonic_index(l-1,l-1-q)-1, k = (ORDER-1)*q+l-2;
-            for (int j = 0; j < groups; ++j) {
-                const vec *r = re+pos+j, *i = im+pos+j;
-                const vec a = r[0], b = r[groups], c = r[2*groups], d = r[3*groups];
-                const vec ai = i[0], bi = i[groups], ci = i[2*groups], di = i[3*groups];
-                const vec x[] = {a,d,-c,-b}, y[] = {-d,a,b,-c}, z[] = {c,-b,a,-d};
-                const vec xi[] = {ai,di,-ci,-bi}, yi[] = {-di,ai,bi,-ci}, zi[] = {ci,-bi,ai,-di};
-                for (int t = 0; t < p->fields; ++t) {
-                    vec *dst = coef+t*stride+j;
-                    if (q < l) {
-                        dst[(p->ri[h]-1)*pitch] += p->dz[k]*x[t];
-                        if (q) dst[(p->ii[h]-1)*pitch] += p->dz[k]*xi[t];
-                    }
-                    if (!q) {
-                        dst[(p->ri[h-1]-1)*pitch] += (2*p->up[k])*y[t];
-                        dst[(p->ii[h-1]-1)*pitch] -= (2*p->up[k])*z[t];
-                        continue;
-                    }
-                    if (q <= l-2) {
-                        dst[(p->ri[h-1]-1)*pitch] += p->up[k]*(y[t]+zi[t]);
-                        dst[(p->ii[h-1]-1)*pitch] += p->up[k]*(yi[t]-z[t]);
-                    }
-                    dst[(p->ri[h+1]-1)*pitch] -= p->down[k]*(y[t]-zi[t]);
-                    if (q > 1) dst[(p->ii[h+1]-1)*pitch] -= p->down[k]*(yi[t]+z[t]);
-                }
-            }
-        }
-    }
-}
-
-static inline void store_targets(double *out, int64_t stride, int live, vec x)
-{
-    out[0] = x[0];
-    if (live > 1) out[stride] = x[1];
-    if (live > 2) out[2*stride] = x[2];
-    if (live > 3) out[3*stride] = x[3];
-}
-
-static inline vec load_targets(const double *in, int64_t stride, int live)
-{
-    return _mm256_setr_pd(in[0],live > 1 ? in[stride] : in[0],
-                         live > 2 ? in[2*stride] : in[0],live > 3 ? in[3*stride] : in[0]);
-}
-
-/* The four SLPn traces are signed left products of the same low rows. */
 static void linear_terms(const vec *re, const vec *im, int trace, vec *linear, vec *gas)
 {
-    static const int index[4][4] = {{0,1,2,3}, {1,0,3,2}, {2,3,0,1}, {3,2,1,0}};
-    static const double sign[4][4] = {{1,1,1,1}, {-1,1,-1,1}, {-1,1,1,-1}, {-1,-1,1,1}};
     const double s = sqrt(0.5);
     for (int j = 0; j < GROUPS; ++j) {
         vec a[4], b[4], r[4];
         for (int c = 0; c < 4; ++c) {
-            const int i = (4+index[trace][c])*GROUPS+j;
-            a[c] = sign[trace][c]*re[i];
-            b[c] = sign[trace][c]*im[i];
-            r[c] = sign[trace][c]*re[i+4*GROUPS];
+            const int i = (4+trace_index[trace][c])*GROUPS+j;
+            a[c] = trace_sign[trace][c]*re[i];
+            b[c] = trace_sign[trace][c]*im[i];
+            r[c] = trace_sign[trace][c]*re[i+4*GROUPS];
         }
         linear[j] = (b[2]*s+a[3]*s)+r[0];
         linear[GROUPS+j] = (-a[0]*s-b[1]*s)+r[3];
@@ -538,18 +233,18 @@ static void linear_terms(const vec *re, const vec *im, int trace, vec *linear, v
 }
 
 
-/* Pass weights are 1, d+1, (d+1)(d+2). The two SLP fits share the
+/* Pass weights are 1 and d+1. The two SLP fits share the
  * unweighted displacement. The GL rules and panel maps are target independent. */
 static void project_batch(edge_panel *p, int count, const double *tx, double *gas)
 {
-    static const int first[] = {0,1,4,10};
+    static const int first[] = {0,1,4};
     const int n = p->rows, slots = p->slots, fields = p->fields, slp = p->slp;
     const int traces = fields == 4 ? 4 : 1, sets = slots*traces;
-    const int passes = slots == 10 ? 3 : (slots == 4 || slp ? 2 : 1);
+    const int passes = slots == 4 || slp ? 2 : 1;
     vec *hr = (vec *)p->scratch, *hi = hr+SOURCES*GROUPS, *z = hi+SOURCES*GROUPS;
     vec *re = z+RADIAL*GROUPS, *im = re+LOW*GROUPS, *coef = im+LOW*GROUPS;
-    vec *linear = coef+4*LOW_H*GROUPS, *angular = linear+30*GROUPS;
-    vec *values = angular+10*GROUPS;
+    vec *linear = coef+4*LOW_H*GROUPS, *angular = linear+12*GROUPS;
+    vec *values = angular+4*GROUPS;
     p->linear = linear;
     p->modes = z;
     qa16_x86_displacement4(count,tx,(double *)hr,(double *)hi,BATCH,ORDER-1+slp);
@@ -569,7 +264,7 @@ static void project_batch(edge_panel *p, int count, const double *tx, double *ga
                 memcpy(z+(d*d+d+1)*GROUPS,s,d*GROUPS*sizeof(vec));
             }
         }
-        /* The first derivative needs degrees 2:4, the second only 3:4. */
+        /* The derivative needs degrees 2:4. */
         low_products(p->weights+fit*WEIGHTS,slp && !fit ? 0 : order+1,hr,hi,re,im);
         if (!order) {
             for (int t = 0; t < traces; ++t)
@@ -589,11 +284,10 @@ static void project_batch(edge_panel *p, int count, const double *tx, double *ga
                 for (int j = 0; j < 3*GROUPS; ++j) linear[3*GROUPS+j] = values[j]-linear[3*GROUPS+j];
             }
         }
-        edge_coefficients(p,re,im,coef,order == 2 ? 3 : 2,SPLIT,GROUPS);
+        edge_coefficients(p,re,im,coef,2,SPLIT,GROUPS,0);
         const int skip = (order+1)*(order+1)-1;
         for (int s = first[order]; s < first[order+1]; ++s) {
-            const int start = slots == 10 ? offsets[s] : s*fields;
-            const int width = slots == 10 ? offsets[s+1]-start : fields;
+            const int start = s*fields;
             const double *h = p->basis+s*H*n;
             for (int c = 0; c < fields; ++c) {
                 const vec *q = coef+LOW_H*c*GROUPS;
@@ -604,7 +298,6 @@ static void project_batch(edge_panel *p, int count, const double *tx, double *ga
                         linear[(3*s+c)*GROUPS+j] = v;
                     }
                 }
-                if (c >= width) continue;
                 const double *map = p->map+(3*fit+start+c)*MODES*n;
                 vec *out = p->field+((3*fit+c)*slots+s)*n*GROUPS;
                 const int projected = slots == 4 && order;
@@ -622,14 +315,10 @@ static void project_batch(edge_panel *p, int count, const double *tx, double *ga
     }
     for (int j = 0; 4*j < count; ++j) {
         if (slots > 1) {
-            /* grad(gas) = -curl(linear), also for each differentiated field. */
+            /* grad(gas) = -curl(linear). */
             for (int c = 0; c < 3; ++c) {
                 const int a = (c+1)%3, b = (c+2)%3;
                 angular[(c+1)*GROUPS+j] = linear[(3*(b+1)+a)*GROUPS+j]-linear[(3*(a+1)+b)*GROUPS+j];
-                if (slots == 10)
-                    for (int v = 0; v <= c; ++v)
-                        angular[hessian[v][c]*GROUPS+j] = linear[(3*hessian[v][b]+a)*GROUPS+j]
-                                                       - linear[(3*hessian[v][a]+b)*GROUPS+j];
             }
         }
         for (int s = 0; s < sets; ++s)
@@ -637,11 +326,6 @@ static void project_batch(edge_panel *p, int count, const double *tx, double *ga
     }
 }
 
-
-static inline vec dot4(const vec a[3], const vec b[3])
-{
-    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-}
 
 /* Broadcast one edge node against four targets. Scatter only at the
  * Fortran output boundary, where edge nodes are contiguous. */
@@ -799,38 +483,7 @@ static void dlpn_project_maps(edge_panel *p, const double *y, const double *t)
                 v[j] = jx[j]*t[3*i]+jy[j]*t[3*i+1]+jz[j]*t[3*i+2];
             }
         memset(u+MODES*n,0,(RADIAL-MODES)*n*sizeof(double));
-        /* The transpose of the harmonic gradient maps degree l-1 to l.
-         * The extra l/(l+1) accounts for the second translation pass. */
-        for (int l = 1; l <= ORDER-SPLIT; ++l) {
-            const int d = l-1;
-            const double scale = (double)l/((l+1)*(2*l-1));
-            for (int q = 0; q <= l; ++q) {
-                const int k = (ORDER-1)*q+l-2;
-                for (int im = 0; im <= (q != 0); ++im) {
-                    double *out = u+(l*l+q+im*l)*n;
-                    const int col = d*d+q;
-                    if (q < l) {
-                        const double a = scale*(l == 1 ? 1 : p->dz[k]);
-                        const double *x = jx+(col+im*d)*n;
-                        for (int i = 0; i < n; ++i) out[i] += a*x[i];
-                    }
-                    if (q+1 < l) {
-                        const double a = scale*p->up[k];
-                        const double *b = jy+(col+1+im*d)*n, *z = jz+(col+1+(1-im)*d)*n;
-                        for (int i = 0; i < n; ++i) out[i] += a*(im ? b[i]-z[i] : b[i]+z[i]);
-                    }
-                    if (q == 1) {
-                        const double a = -scale*(l == 1 ? sqrt(2.0) : 2*p->down[k]);
-                        const double *b = (im ? jz : jy)+d*d*n;
-                        for (int i = 0; i < n; ++i) out[i] += a*b[i];
-                    } else if (q > 1) {
-                        const double a = scale*p->down[k];
-                        const double *b = jy+(col-1+im*d)*n, *z = jz+(col-1+(1-im)*d)*n;
-                        for (int i = 0; i < n; ++i) out[i] += a*(im ? -(b[i]+z[i]) : z[i]-b[i]);
-                    }
-                }
-            }
-        }
+        raise_degree(p,n,ORDER-SPLIT,1,jx,jy,jz,u);
     }
 }
 
@@ -963,60 +616,6 @@ int qa16_x86_dlpn_translate_edge(int64_t m, const double *tx, int64_t nbd, const
     return 0;
 }
 
-
-int qa16_x86_dlpnn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *basis,
-                                  const double *a, const double *la, const double *mu, double *line, double *gas)
-{
-    edge_panel p;
-    if (m <= 0) return 0;
-    if (prepare_panel(&p,nbd,basis,a,10,3,NULL,NULL)) return 1;
-    const int x[6] = {DX,DX,DX,DY,DY,DZ}, y[6] = {DX,DY,DZ,DY,DZ,DZ};
-    for (int64_t j = 0; j < m; j += BATCH) {
-        const int count = m-j < BATCH ? (int)(m-j) : BATCH;
-        project_batch(&p,count,tx+3*j,gas+10*j);
-        for (int t = 0; 4*t < count; ++t) {
-            const int live = count-4*t;
-            const int64_t first = j+4*t;
-            vec l[10][3], w[10][3], sum[6];
-            for (int s = 0; s < 10; ++s)
-                for (int c = 0; c < 3; ++c) {
-                    l[s][c] = p.linear[(3*s+c)*GROUPS+t];
-                    w[s][c] = load_targets(la+30*first+3*s+c,30,live);
-                }
-            for (int k = 0; k < 6; ++k) {
-                const int s = k+DXX, u = x[k], v = y[k];
-                sum[k] = dot4(w[0],l[s])+dot4(w[s],l[0])+dot4(w[u],l[v])+dot4(w[v],l[u]);
-            }
-            /* Reconstruct the seven dependent fields in registers. Each
-             * target accumulates its four product-rule terms in node order. */
-            for (int i = 0; i < nbd; ++i) {
-                vec f[10][3];
-                const double *src = mu+30*(first*nbd+i);
-                for (int s = 0; s < 10; ++s) {
-                    for (int c = 0; c < offsets[s+1]-offsets[s]; ++c)
-                        f[s][c] = p.field[((10*c+s)*nbd+i)*GROUPS+t];
-                    for (int c = 0; c < 3; ++c)
-                        w[s][c] = load_targets(src+3*s+c,30*nbd,live);
-                }
-                f[DZ][2] = -f[DX][0]-f[DY][1];
-                f[DXZ][2] = -f[DXX][0]-f[DXY][1];
-                f[DYZ][2] = -f[DXY][0]-f[DYY][1];
-                f[DYZ][1] = f[DXX][2]+f[DYY][2]-f[DXZ][0];
-                for (int c = 0; c < 3; ++c) f[DZZ][c] = -f[DXX][c]-f[DYY][c];
-                for (int k = 0; k < 6; ++k) {
-                    const int s = k+DXX, u = x[k], v = y[k];
-                    sum[k] += dot4(w[0],f[s]);
-                    sum[k] += dot4(w[s],f[0]);
-                    sum[k] += dot4(w[u],f[v]);
-                    sum[k] += dot4(w[v],f[u]);
-                }
-            }
-            for (int k = 0; k < 6; ++k) store_targets(line+6*first+k,6,live,sum[k]);
-        }
-    }
-    free(p.storage);
-    return 0;
-}
 
 typedef qa16_x86_complex4 vector_complex;
 
@@ -1310,16 +909,16 @@ void qa16_x86_dlpn_backward(int64_t m, const double *tx, const double complex *r
 /* Fuse the edge moments into backward LocLoc. SLP shares the displacement
  * and alpha product with chi, including the swapped-edge correction. */
 static inline __attribute__((always_inline))
-void edge_translate(int64_t m, const double *tx, const double *product, const double complex *low,
-                    double *alpha, double *chi, int fast)
+void edge_translate(int64_t m, const double *tx, const double *product, const double *second, int stride,
+                    const double complex *low, double *alpha, double *chi, int fast)
 {
     pthread_once(&dlpn_once,make_dlpn_tables);
     const dlpn_term *terms = fast ? apply_terms : dlpn_terms;
     const int *split = fast ? imag_only : dlpn_offset+1;
-    const int sets = chi ? 2 : 1, width = chi ? (ORDER+1)*(ORDER+1)-1 : H, stride = sets*3*width;
+    const int sets = chi ? 2 : 1, width = chi ? (ORDER+1)*(ORDER+1)-1 : H;
     for (int64_t start = 0; start < m; start += 4) {
         const int count = m-start < 4 ? (int)(m-start) : 4;
-        const double *base = product+stride*start;
+        const double *base = product+stride*start, *base2 = second+(chi ? stride*start : 0);
         vector_complex h[4][COEFFICIENTS];
         _Alignas(64) vector_complex modes[DLPN_MODES];
         __m256d sum[sets][SOURCES][4];
@@ -1353,7 +952,7 @@ void edge_translate(int64_t m, const double *tx, const double *product, const do
                         const double complex *v = low+12*(sets*start+s)+4*row;
                         for (int c = 0; c < 4; ++c) w[s][c] = moment_vector(v+c,count,12*sets,p);
                     } else {
-                        edge_moment(base+s*3*width,width,stride,count,l,p,w[s]);
+                        edge_moment(s ? base2 : base,width,stride,count,l,p,w[s]);
                     }
                     if (s) {
                         for (int c = 0; c < 3; ++c) {
@@ -1401,13 +1000,14 @@ void edge_translate(int64_t m, const double *tx, const double *product, const do
 void qa16_x86_dlp_edge_translate(int64_t m, const double *tx, const double *product, const double complex *low,
                                   double *omega, const _Bool *apply)
 {
-    edge_translate(m,tx,product,low,omega,NULL,apply && *apply);
+    edge_translate(m,tx,product,product,3*H,low,omega,NULL,apply && *apply);
 }
 
 void qa16_x86_slp_edge_translate(int64_t m, const double *tx, const double *product, const double complex *low,
                                   double *alpha, double *chi, const _Bool *apply)
 {
-    edge_translate(m,tx,product,low,alpha,chi,apply && *apply);
+    const int width = (ORDER+1)*(ORDER+1)-1;
+    edge_translate(m,tx,product,product+3*width,6*width,low,alpha,chi,apply && *apply);
 }
 
 /* Backward LocLoc with the output degree lowered by one or two. Keep
@@ -1537,5 +1137,3 @@ void qa16_x86_dlpnn_backward(int64_t m, const double *tx, const double *product,
         }
     }
 }
-
-#pragma GCC pop_options

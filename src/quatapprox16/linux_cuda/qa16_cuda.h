@@ -256,6 +256,26 @@ cudaError_t qa16_cuda_combine_components_r64(qa16_cuda_fused_plan *plan,const do
 cudaError_t qa16_cuda_combine_components_r32(qa16_cuda_fused_plan *plan,const float *tx,
     const float *h,const float *a,const float *factors,float *field,float *linear,cudaStream_t stream);
 
+/* Backward translation, for the weights of the 136 fitted coefficients in one
+ * value at a target. The fused evaluators translate a fit a(4,136) to a target
+ * and return its fields: L and gas, then F at the edge nodes from 255 edge
+ * harmonics. Here moments holds the factors of those fields in a value, and
+ * the result w gives the same value as sum(w*a). Factors come in the order
+ * L(3), gas, F(3,harmonics), in the local patch frame.
+ *   DLP   moments(769,m), w(4,136,m). Also for SLPn, by quaternion products.
+ *   SLP   moments(868+769,m), w(4,136,2,m) for the fits g and d. The first field
+ *         has 288 harmonics. The second is the gradient of d.
+ *   DLPN  moments(769,0:3,m), w(4,136,0:3,m). Column 0 is the DLP. Column c
+ *         takes its own factors of the fields, and the factors of column 0 on
+ *         the derivative of the fields along local axis c.
+ * tx(3,m) are local targets. All arrays are distinct FP64 DEVICE buffers. */
+typedef struct qa16_cuda_backward_plan qa16_cuda_backward_plan;
+enum { QA16_BACKWARD_DLP, QA16_BACKWARD_SLP, QA16_BACKWARD_DLPN };
+cudaError_t qa16_cuda_backward_create(qa16_cuda_backward_plan **plan, int kind);
+cudaError_t qa16_cuda_backward_destroy(qa16_cuda_backward_plan *plan);
+cudaError_t qa16_cuda_backward_r64(const qa16_cuda_backward_plan *plan, int pairs,
+    const double *tx, const double *moments, double *w, cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

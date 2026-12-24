@@ -284,3 +284,4 @@ extern "C" cudaError_t qa16_cuda_lap3ddlp_edge_r32(const qa16_cuda_edge_plan *pl
 
 // Shares the order-16 derivative table and component convention above.
 #include "quaternion_fused_edge.cuh"
+#include "quaternion_backward.cuh"

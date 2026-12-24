@@ -7,6 +7,7 @@ _qa16_metal_source:
     .incbin "quaternion_density_fit.metal"
     .incbin "quaternion_patch_precompute.metal"
     .incbin "quaternion_fused_edge.metal"
+    .incbin "quaternion_backward_edge.metal"
     .byte 0
     .globl _qa16_metal_source_r32
 _qa16_metal_source_r32:

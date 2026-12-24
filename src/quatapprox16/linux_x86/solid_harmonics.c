@@ -275,7 +275,6 @@ void qa16_x86_displacement4(int count, const double *tx, double *re, double *im,
     }
 }
 
-
 enum { order = NTERMS, max_modes = order*(order+1)/2-1 };
 
 static inline void add_scaled(__m256d *sum, __m256d value, __m256d scale)

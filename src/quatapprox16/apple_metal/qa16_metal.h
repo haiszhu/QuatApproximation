@@ -287,6 +287,44 @@ int qa16_metal_combine_components_r32(const qa16_metal_fused_plan *plan, id<MTLB
                                       id<MTLBuffer> a, id<MTLBuffer> factors, id<MTLBuffer> field,
                                       id<MTLBuffer> linear, id<MTLCommandBuffer> commands);
 
+/* Rows of a layer's matrix in float pairs, the transpose of the fits and the
+ * fused calls: from weights on the fields a fused call returns to the weights
+ * of the density at the patch's 136 nodes, for a kernel that multiplies them
+ * before the sum over the nodes, as the Helmholtz phase does. layer is one of
+ * the four below and counts(patches) are host target counts. A rows call takes
+ * at most `most` patches and `held` targets: the plan keeps 0.6 MB for each such
+ * patch, 1.2 MB for the SLP, and 14 KB for each such target, 28 KB for the SLP
+ * or 57 KB for DLPn. values(136,136) are 136 smooth densities at the
+ * nodes, one a column, such as the Koornwinder polynomials, and inverse is the
+ * matrix's inverse. A call fits each patch to them once. The kernels of a layer
+ * are compiled at its first plan. Finish outstanding uses before destroying a
+ * plan. NULL is accepted there. */
+enum { QA16_BACKWARD_DLP = 0, QA16_BACKWARD_SLP = 1, QA16_BACKWARD_SLPN = 2, QA16_BACKWARD_DLPN = 3 };
+typedef struct qa16_metal_backward_plan qa16_metal_backward_plan;
+int qa16_metal_backward_create(const qa16_metal_kernels *kernels, qa16_metal_backward_plan **plan, int layer,
+                               int patches, int order, const int *counts, int most, int held, const double *values,
+                               const double *inverse);
+int qa16_metal_backward_destroy(qa16_metal_backward_plan *plan);
+
+/* The rows of the targets of patches first..first+count-1. tx(2,3,pairs) are
+ * the local targets and harmonics the layer's patch setup's: 256 columns, the
+ * SLP's 288. With m the targets of these patches in pair order,
+ * weights(2,3,rows,sets,m) weigh the translated field at each edge node and
+ * linear(2,4,sets,m) its terms lx, ly, lz and gas. DLP and SLPn have one set.
+ * SLP has two, the field grad(g) - phi(d) and the field grad(d). DLPn has
+ * four: set c = 1..3 weighs the field for component c of the gradient and set
+ * 0 the field's derivative by component c of the target. lu and pivots are
+ * the setup's factor, of info 0. normal and frame are the SLP fit's and read
+ * by the SLP and SLPn, fm by the SLP; pass nil for what a layer does not read.
+ * result(2,136,parts,m) has parts 1, SLPn's 3 vector components, or DLPn's 4:
+ * with set 0 on the field itself, the scalar DLP's row, then the three
+ * components, in the patch frame and with no factor of 1/(4 pi) or of the
+ * frame's scale. Encodes one compute pass and returns. */
+int qa16_metal_backward_rows_r64(const qa16_metal_backward_plan *plan, int first, int count, id<MTLBuffer> tx,
+                                 id<MTLBuffer> harmonics, id<MTLBuffer> weights, id<MTLBuffer> linear,
+                                 id<MTLBuffer> lu, id<MTLBuffer> pivots, id<MTLBuffer> normal, id<MTLBuffer> frame,
+                                 id<MTLBuffer> fm, id<MTLBuffer> result, id<MTLCommandBuffer> commands);
+
 #ifdef __cplusplus
 }
 #endif

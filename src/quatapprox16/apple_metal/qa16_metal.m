@@ -29,6 +29,16 @@
 // 32 KiB of threadgroup memory, 2,312 for SLP. A patch of a dispatch takes
 // 412 KB of the plan's workspace at 12 targets a pass: the contracted fit and
 // the translated rows of a pass. SLPn has the DLP's targets and 1,024 rows.
+// The fits of a basis: threads in a threadgroup and the right-hand sides it
+// holds, 4,352 bytes each.
+#ifndef QA16_METAL_MODES
+#define QA16_METAL_MODES 128, 4
+#endif
+// The rows of a matrix, a threadgroup a target: threads for its coefficients,
+// for its moments and for its rows, the last at least one a node.
+#ifndef QA16_METAL_BACKWARD
+#define QA16_METAL_BACKWARD 256, 160, 160
+#endif
 #ifndef QA16_METAL_FUSED
 #define QA16_METAL_FUSED 384, 12, 768
 #endif
@@ -61,6 +71,11 @@ enum { vr = 136 };
     // [2], and the terms of DLPn's edge gradients.
     id<MTLBuffer> factors, recurrence, groups[3], ranges[3], weights[3], gradients;
     int stride[3];
+    // The backward kernels, their transposed maps of DLP [0] and SLP [1] and
+    // DLPn's displacement gradients, made when a plan first asks for them.
+    id<MTLLibrary> library;
+    id<MTLComputePipelineState> coefficients[4], moments[4], mode_fits[4], mode_rows[4];
+    id<MTLBuffer> back_edge_ranges[2], back_edge[2], back_slices[2], back_terms[2], back_order[2], back_gradient;
 }
 @end
 
@@ -201,6 +216,24 @@ static void compose(Row *rows, const Row *raw)
         }
 }
 
+// The SLP's second fit: its gradient field, then its values. The constant
+// translation row subtracts from the tangent term and adds to the solid
+// angle's, and degrees 1..16 subtract from the first field.
+static void compose_values(Row *rows, const Row *second)
+{
+    compose(rows + slp_grad, second);
+    add(rows, second, 3, ar, 1);
+    for (int c = 0; c < 3; ++c) add(rows, second, c, br + 2 * c, -1);
+    for (int l = 1; l <= 16; ++l)
+        for (int p = 0; p <= l; ++p) {
+            const int row = 8 * (l * (l + 1) / 2 + l - p), column = l * l - 1 + (p ? 2 * p - 1 : 0);
+            for (int c = 0; c < 3; ++c) {
+                add(rows, second, 4 + 3 * column + c, row + br + 2 * c, -1);
+                if (p) add(rows, second, 4 + 3 * (column + 1) + c, row + bi + 2 * c, -1);
+            }
+        }
+}
+
 // The device tables of a layer, DLP 0, SLP 1 or SLPn 2: for each group of 32
 // rows its offset in a patch's stride entries and its number of harmonics,
 // and the weights of entry offset + 32*harmonic + row. Returns nonzero when
@@ -238,21 +271,8 @@ static int fused_tables(QA16MetalKernels *k, id<MTLDevice> device, int slp)
         compose(rows, raw);
     }
     if (slp == 1) {
-        // The second fit's gradient field, then its values: the constant
-        // translation row subtracts from the tangent term and adds to the
-        // solid angle's, and degrees 1..16 subtract from the first field.
         translation(second, 1);
-        compose(rows + slp_grad, second);
-        add(rows, second, 3, ar, 1);
-        for (int c = 0; c < 3; ++c) add(rows, second, c, br + 2 * c, -1);
-        for (int l = 1; l <= 16; ++l)
-            for (int p = 0; p <= l; ++p) {
-                const int row = 8 * (l * (l + 1) / 2 + l - p), column = l * l - 1 + (p ? 2 * p - 1 : 0);
-                for (int c = 0; c < 3; ++c) {
-                    add(rows, second, 4 + 3 * column + c, row + br + 2 * c, -1);
-                    if (p) add(rows, second, 4 + 3 * (column + 1) + c, row + bi + 2 * c, -1);
-                }
-            }
+        compose_values(rows, second);
     }
     // Merge the terms of each row that share a harmonic and a fit entry.
     int failed = 0, total = 0;
@@ -364,17 +384,194 @@ static void gradient_terms(Weight *t)
     }
 }
 
+// Rows of (index, mode, factor) as device entries, their index and mode packed
+// in one int, and the ranges(count+1) of each row.
+static int pack_rows(id<MTLDevice> device, const Row *rows, int count, id<MTLBuffer> __strong *ranges,
+                     id<MTLBuffer> __strong *entries)
+{
+    size_t total = 0;
+    for (int r = 0; r < count; ++r) {
+        if (rows[r].failed) return 1;
+        total += (size_t)rows[r].count;
+    }
+    *ranges = [device newBufferWithLength:((size_t)count + 1) * sizeof(int) options:MTLResourceStorageModeShared];
+    *entries = [device newBufferWithLength:total * sizeof(Weight) options:MTLResourceStorageModeShared];
+    if (!*ranges || !*entries) return 1;
+    int *start = (*ranges).contents, used = 0;
+    Weight *out = (*entries).contents;
+    for (int r = 0; r < count; ++r) {
+        start[r] = used;
+        for (int i = 0; i < rows[r].count; ++i) {
+            const Term t = rows[r].terms[i];
+            const float high = (float)t.factor;
+            out[used++] = (Weight){t.index | t.mode << 16, high, (float)(t.factor - high)};
+        }
+    }
+    start[count] = used;
+    return 0;
+}
+
+// A row of the coefficients in a target's weights, a displacement harmonic in
+// the high half, and its factor, with a second harmonic's or none.
+typedef struct {
+    int input, second;
+    float h, l, second_h, second_l;
+} Joined;
+
+typedef struct {
+    int row, count;
+} Length;
+
+static int by_length(const void *a, const void *b)
+{
+    const Length *x = a, *y = b;
+    return x->count != y->count ? y->count - x->count : x->row - y->row;
+}
+
+// The translation in transpose, for the device: quaternions of the fit with
+// about as many terms form a slice of 32, whose terms are interleaved, short
+// ones padded with zeros. Terms on one coefficient are joined in twos.
+static int slice_rows(id<MTLDevice> device, const Row *rows, int count, id<MTLBuffer> __strong *slices,
+                      id<MTLBuffer> __strong *terms, id<MTLBuffer> __strong *order)
+{
+    const int groups = (count + 31) / 32;
+    int most = 0, total = 0, status = 1;
+    for (int r = 0; r < count; ++r) {
+        if (rows[r].failed) return 1;
+        if (rows[r].count > most) most = rows[r].count;
+    }
+    Joined *all = calloc((size_t)count * most, sizeof *all);
+    Length *length = calloc(count, sizeof *length);
+    *slices = [device newBufferWithLength:2 * groups * sizeof(int) options:MTLResourceStorageModeShared];
+    *order = [device newBufferWithLength:count * sizeof(int) options:MTLResourceStorageModeShared];
+    if (!all || !length || !*slices || !*order) goto done;
+    for (int r = 0; r < count; ++r) {
+        Joined *t = all + (size_t)r * most;
+        int used = 0;
+        for (int i = 0; i < rows[r].count; ++i) {
+            const Term term = rows[r].terms[i];
+            const float high = (float)term.factor, low = (float)(term.factor - high);
+            // The real parts of a coefficient's components, then the imaginary.
+            const int input = 2 * (term.index / 8) + term.index % 8;
+            int at = 0;
+            while (at < used && ((t[at].input & 0xffff) != input || t[at].second_h != 0)) ++at;
+            if (at < used) {
+                t[at].second = term.mode;
+                t[at].second_h = high;
+                t[at].second_l = low;
+            } else {
+                t[used++] = (Joined){input | term.mode << 16, 0, high, low, 0, 0};
+            }
+        }
+        length[r] = (Length){r, used};
+    }
+    qsort(length, (size_t)count, sizeof *length, by_length);
+    int *slice = (*slices).contents;
+    for (int g = 0; g < groups; ++g) {
+        slice[2 * g] = total;
+        slice[2 * g + 1] = length[32 * g].count;
+        total += 32 * length[32 * g].count;
+    }
+    *terms = [device newBufferWithLength:total * sizeof(Joined) options:MTLResourceStorageModeShared];
+    if (!*terms) goto done;
+    memset((*terms).contents, 0, total * sizeof(Joined));
+    for (int k = 0; k < count; ++k) {
+        ((int *)(*order).contents)[k] = length[k].row;
+        Joined *to = (Joined *)(*terms).contents + slice[2 * (k / 32)] + k % 32;
+        for (int i = 0; i < length[k].count; ++i) to[32 * i] = all[(size_t)length[k].row * most + i];
+    }
+    status = 0;
+done:
+    free(all);
+    free(length);
+    return status;
+}
+
+// The two maps of the backward kernels, transposed from the DLP's (slp 0) or
+// the SLP's: for each real entry of the translated coefficients the rows of
+// the composed map that read it, and for each quaternion of the fits the
+// translated entries and harmonics it reaches. The translation acts alike on
+// the four components, up to the sign of the first, whose terms these are.
+static int backward_tables(QA16MetalKernels *k, id<MTLDevice> device, int slp)
+{
+    const int inputs = 8 * coefficients * (slp ? 2 : 1), outputs = vr * (slp ? 2 : 1),
+              all = slp ? slp_grad + fields : fields, allocated = 2 * inputs + outputs + all;
+    Row *raw = calloc(allocated, sizeof *raw);
+    if (!raw) return 1;
+    Row *rows = raw + inputs, *edge = rows + all, *moments = edge + inputs;
+    translation(raw, 0);
+    if (slp) translation(raw + 8 * coefficients, 1);
+    int failed = 0;
+    for (int r = 0; r < inputs; ++r) {
+        failed |= raw[r].failed;
+        for (int i = 0; r % 8 < 2 && i < raw[r].count; ++i)
+            push(moments + raw[r].terms[i].index / 4, r, raw[r].terms[i].mode, raw[r].terms[i].factor);
+        raw[r].count = 0;
+        push(raw + r, r, 0, 1);
+    }
+    compose(rows, raw);
+    if (slp) compose_values(rows, raw + 8 * coefficients);
+    for (int r = 0; r < all; ++r) {
+        failed |= rows[r].failed;
+        for (int i = 0; i < rows[r].count; ++i) push(edge + rows[r].terms[i].index, r, 0, rows[r].terms[i].factor);
+    }
+    if (!failed)
+        failed = pack_rows(device, edge, inputs, &k->back_edge_ranges[slp], &k->back_edge[slp]) ||
+                 slice_rows(device, moments, outputs, &k->back_slices[slp], &k->back_terms[slp], &k->back_order[slp]);
+    for (int r = 0; r < allocated; ++r) free(raw[r].terms);
+    free(raw);
+    return failed;
+}
+
+// The target's gradient of the displacement harmonics through degree 15, two
+// terms each: t(2,256,3) for axes x, y and z of the patch frame. displacement
+// evaluates r^n P_n^p e^(ip phi), normalised by sqrt((n-p)!/(n+p)!) and without
+// the sign (-1)^p, at (y, z, -x), the polar axis last.
+static void displacement_gradients(Weight *t)
+{
+    memset(t, 0, 2 * 256 * 3 * sizeof *t);
+#define AT(n, p, im) ((n) * (n) + 2 * (p) - ((p) && !(im)))
+#define PUT(axis, slot, from, scale)                                          \
+    do {                                                                      \
+        const double v_ = scale;                                              \
+        const float h_ = (float)v_;                                           \
+        t[2 * (256 * (axis) + k) + (slot)] = (Weight){from, h_, (float)(v_ - h_)}; \
+    } while (0)
+    for (int n = 1; n <= 15; ++n)
+        for (int p = 0; p <= n; ++p)
+            for (int im = 0; im <= (p > 0); ++im) {
+                const int k = AT(n, p, im);
+                if (p < n) PUT(0, 0, AT(n - 1, p, im), -sqrt((double)((n - p) * (n + p))));
+                if (p + 1 < n) {
+                    // Order zero has no conjugate term, so the whole factor.
+                    const double up = (p ? 0.5 : 1.0) * sqrt((double)((n - p) * (n - p - 1)));
+                    PUT(1, 0, AT(n - 1, p + 1, im), -up);
+                    PUT(2, 0, AT(n - 1, p + 1, !im), im ? up : -up);
+                }
+                if (p) {
+                    const double down = 0.5 * sqrt((double)((n + p) * (n + p - 1)));
+                    if (!im || p > 1) PUT(1, 1, AT(n - 1, p - 1, im), down);
+                    if (im || p > 1) PUT(2, 1, AT(n - 1, p - 1, !im), im ? down : -down);
+                }
+            }
+#undef PUT
+#undef AT
+}
+
 int qa16_metal_create(qa16_metal_kernels **kernels, id<MTLDevice> device)
 {
     static const int lu[] = {QA16_METAL_LU}, prepare[] = {QA16_METAL_PREPARE}, fused[] = {QA16_METAL_FUSED};
     static const int lu32[] = {QA16_METAL_LU_R32}, fused32[] = {QA16_METAL_FUSED_R32};
+    static const int solve[] = {QA16_METAL_MODES}, backward[] = {QA16_METAL_BACKWARD};
     if (!kernels) return 1;
     *kernels = NULL;
     if (!device) return 1;
     if (lu[0] % 32 || lu[1] < 1 || lu[1] > 7 || lu[2] < 1 || lu[0] % lu[2] || QA16_METAL_FIT < vr ||
         prepare[0] % 32 || prepare[0] < 160 + 72 || prepare[1] < 1 || fused[0] < 1 || fused[1] < 1 ||
         fused[1] > 14 || fused[2] < 1 || lu32[0] % 32 || lu32[1] < 1 || lu32[1] > 14 || lu32[2] < 1 ||
-        lu32[0] % lu32[2] || fused32[0] < 1 || fused32[1] < 4 || fused32[1] > 28 || fused32[1] % 4 || fused32[2] < 1)
+        lu32[0] % lu32[2] || fused32[0] < 1 || fused32[1] < 4 || fused32[1] > 28 || fused32[1] % 4 || fused32[2] < 1 ||
+        solve[0] < 1 || solve[1] < 1 || solve[1] > 7 || backward[0] < 1 || backward[1] % 32 || backward[1] < 1 ||
+        backward[2] < vr)
         return 2;
     QA16MetalKernels *k = [QA16MetalKernels new];
     MTLCompileOptions *options = [MTLCompileOptions new];
@@ -402,13 +599,16 @@ int qa16_metal_create(qa16_metal_kernels **kernels, id<MTLDevice> device)
     for (int s = 0; s < 2; ++s) {
         options.preprocessorMacros = @{@"THREADS": @(threads[s][0]), @"WIDTH": @(width[s]), @"ROWS": @(lanes[s]),
                                        @"PREPARE_THREADS": @(prepare[0]), @"TARGET_THREADS": @(prepare[1]),
-                                       @"FUSED_THREADS": @(threads[s][4]), @"TILE": @(tile[s])};
+                                       @"FUSED_THREADS": @(threads[s][4]), @"TILE": @(tile[s]),
+                                       @"SOLVE_THREADS": @(solve[0]), @"BATCH": @(solve[1]),
+                                       @"COEFFICIENT_THREADS": @(backward[0]), @"MOMENT_THREADS": @(backward[1])};
         NSError *error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:@(source[s]) options:options error:&error];
         if (!library) {
             NSLog(@"quatapprox16 Metal kernels: %@", error.localizedDescription);
             return 2;
         }
+        if (s == 0) k->library = library;
         for (int i = 0; i < kernel_count; ++i) {
             *state[s][i] = [device newComputePipelineStateWithFunction:[library newFunctionWithName:name[i]]
                                                                  error:&error];
@@ -1088,4 +1288,161 @@ int qa16_metal_lap3dslp_fused_r32(const qa16_metal_fused_plan *plan, id<MTLBuffe
                                   id<MTLCommandBuffer> commands)
 {
     return launch_fused(plan, 1, 1, tx, sxbd, dsxbd, harmonics, a, g1, g3, gas, f0, commands);
+}
+
+@interface QA16MetalBackwardPlan : NSObject {
+@public
+    QA16MetalKernels *kernels;
+    int patches, order, pairs, layer, most, held; // most patches and targets a call takes
+    // A call's coefficients and moments, the basis at the nodes and the
+    // patches' fits of it.
+    id<MTLBuffer> offsets, coefficients, moments, values, inverse, fits;
+}
+@end
+
+@implementation QA16MetalBackwardPlan
+@end
+
+static id<MTLComputePipelineState> backward_state(QA16MetalKernels *k, NSString *name, int threads)
+{
+    NSError *error = nil;
+    id<MTLComputePipelineState> state =
+        [k->fused.device newComputePipelineStateWithFunction:[k->library newFunctionWithName:name] error:&error];
+    if (state && (int)state.maxTotalThreadsPerThreadgroup >= threads) return state;
+    NSLog(@"quatapprox16 Metal %@: %@", name, error ? error.localizedDescription : @"threadgroup too large");
+    return nil;
+}
+
+// count doubles as float pairs.
+static id<MTLBuffer> pairs(id<MTLDevice> device, const double *x, size_t count)
+{
+    id<MTLBuffer> buffer = [device newBufferWithLength:2 * count * sizeof(float) options:MTLResourceStorageModeShared];
+    float *t = buffer.contents;
+    for (size_t i = 0; t && i < count; ++i) {
+        t[2 * i] = (float)x[i];
+        t[2 * i + 1] = (float)(x[i] - t[2 * i]);
+    }
+    return buffer;
+}
+
+int qa16_metal_backward_create(const qa16_metal_kernels *kernels, qa16_metal_backward_plan **plan, int layer,
+                               int patches, int order, const int *counts, int most, int held, const double *values,
+                               const double *inverse)
+{
+    static const int layout[] = {QA16_METAL_BACKWARD}, solve[] = {QA16_METAL_MODES};
+    // SLPn takes the DLP's moments and DLPn the DLP's fits.
+    static NSString *const name[][4] = {
+        {@"backward_coefficients_dlp", @"backward_moments_dlp", @"backward_fits_dlp", @"backward_rows_dlp"},
+        {@"backward_coefficients_slp", @"backward_moments_slp", @"backward_fits_slp", @"backward_rows_slp"},
+        {@"backward_coefficients_dlp", @"backward_moments_dlp", @"backward_fits_slpn", @"backward_rows_slpn"},
+        {@"backward_coefficients_dlpn", @"backward_moments_dlpn", @"backward_fits_dlp", @"backward_rows_dlpn"}};
+    if (!plan) return 1;
+    *plan = NULL;
+    if (!kernels || layer < 0 || layer > 3 || patches < 0 || (order != 16 && order != 24) || (patches && !counts) ||
+        most < 1 || held < 0 || !values || !inverse)
+        return 1;
+    QA16MetalKernels *k = (__bridge QA16MetalKernels *)(void *)kernels;
+    id<MTLDevice> device = k->fused.device;
+    const int slp = layer == QA16_BACKWARD_SLP;
+    if (!k->back_terms[slp] && backward_tables(k, device, slp)) return 2;
+    if (!k->back_gradient) {
+        k->back_gradient = [device newBufferWithLength:2 * 256 * 3 * sizeof(Weight) options:MTLResourceStorageModeShared];
+        if (!k->back_gradient) return 2;
+        displacement_gradients(k->back_gradient.contents);
+    }
+    if (!k->coefficients[layer]) k->coefficients[layer] = backward_state(k, name[layer][0], layout[0]);
+    if (!k->moments[layer]) k->moments[layer] = backward_state(k, name[layer][1], layout[1]);
+    if (!k->mode_fits[layer]) k->mode_fits[layer] = backward_state(k, name[layer][2], solve[0]);
+    if (!k->mode_rows[layer]) k->mode_rows[layer] = backward_state(k, name[layer][3], layout[2]);
+    if (!k->coefficients[layer] || !k->moments[layer] || !k->mode_fits[layer] || !k->mode_rows[layer]) return 2;
+    QA16MetalBackwardPlan *p = [QA16MetalBackwardPlan new];
+    p->kernels = k;
+    p->patches = patches;
+    p->order = order;
+    p->layer = layer;
+    p->most = most < patches ? most : patches;
+    p->held = held;
+    p->offsets = [device newBufferWithLength:((size_t)patches + 1) * sizeof(int) options:MTLResourceStorageModeShared];
+    if (!p->offsets) return 2;
+    int *offsets = p->offsets.contents;
+    offsets[0] = 0;
+    for (int i = 0; i < patches; ++i) {
+        if (counts[i] < 0 || counts[i] > INT_MAX - offsets[i]) return 1;
+        offsets[i + 1] = offsets[i] + counts[i];
+    }
+    p->pairs = offsets[patches];
+    if (p->pairs && held) {
+        const size_t copies = layer == QA16_BACKWARD_DLPN ? 4 : 1, fits = slp ? 2 : 1, real = 2 * sizeof(float);
+        p->coefficients = [device newBufferWithLength:(size_t)held * copies * fits * 8 * coefficients * real
+                                              options:MTLResourceStorageModePrivate];
+        p->moments = [device newBufferWithLength:(size_t)held * copies * fits * 4 * vr * real
+                                         options:MTLResourceStorageModePrivate];
+        p->fits = [device newBufferWithLength:(size_t)p->most * fits * 4 * vr * vr * real options:MTLResourceStorageModePrivate];
+        p->values = pairs(device, values, vr * vr);
+        p->inverse = pairs(device, inverse, vr * vr);
+        if (!p->coefficients || !p->moments || !p->fits || !p->values || !p->inverse) return 2;
+    }
+    *plan = (qa16_metal_backward_plan *)(__bridge_retained void *)p;
+    return 0;
+}
+
+int qa16_metal_backward_destroy(qa16_metal_backward_plan *plan)
+{
+    if (plan) (void)(__bridge_transfer QA16MetalBackwardPlan *)(void *)plan;
+    return 0;
+}
+
+int qa16_metal_backward_rows_r64(const qa16_metal_backward_plan *plan, int first, int count, id<MTLBuffer> tx,
+                                 id<MTLBuffer> harmonics, id<MTLBuffer> weights, id<MTLBuffer> linear,
+                                 id<MTLBuffer> lu, id<MTLBuffer> pivots, id<MTLBuffer> normal, id<MTLBuffer> frame,
+                                 id<MTLBuffer> fm, id<MTLBuffer> result, id<MTLCommandBuffer> commands)
+{
+    static const int layout[] = {QA16_METAL_BACKWARD}, threads[] = {QA16_METAL_MODES};
+    if (!plan) return 1;
+    QA16MetalBackwardPlan *p = (__bridge QA16MetalBackwardPlan *)(void *)plan;
+    if (first < 0 || count < 0 || count > p->patches - first || count > p->most) return 1;
+    const int *offsets = p->offsets.contents, rows = 3 * p->order;
+    const size_t here = (size_t)(offsets[first + count] - offsets[first]);
+    if (!here) return 0;
+    const int slp = p->layer == QA16_BACKWARD_SLP;
+    const bool rotated = slp || p->layer == QA16_BACKWARD_SLPN;
+    const size_t real = 2 * sizeof(float), patches = (size_t)p->patches, sets = p->layer == QA16_BACKWARD_DLPN ? 4 : slp ? 2 : 1,
+                 parts = p->layer == QA16_BACKWARD_DLPN ? 4 : p->layer == QA16_BACKWARD_SLPN ? 3 : 1;
+    if (!commands || here > (size_t)p->held || tx.length < 3 * (size_t)p->pairs * real ||
+        harmonics.length < patches * (slp ? slp_modes : 256) * rows * real || weights.length < 3 * rows * sets * here * real ||
+        linear.length < 4 * sets * here * real || lu.length < patches * 4 * vr * vr * real ||
+        pivots.length < patches * vr * sizeof(int) || result.length < here * parts * vr * real ||
+        (rotated && (normal.length < patches * 3 * vr * real || frame.length < patches * 13 * real)) ||
+        (slp && fm.length < patches * vr * vr * real))
+        return 1;
+    QA16MetalKernels *k = p->kernels;
+    const int call[] = {first, rows, offsets[first], count};
+    const MTLSize targets = MTLSizeMake(here, 1, 1);
+    id<MTLComputeCommandEncoder> pass = [commands computeCommandEncoder];
+    [pass setComputePipelineState:k->coefficients[p->layer]];
+    id<MTLBuffer> edge[] = {k->back_edge_ranges[slp], k->back_edge[slp], p->offsets, harmonics, weights, linear,
+                            p->coefficients};
+    for (int i = 0; i < 7; ++i) [pass setBuffer:edge[i] offset:0 atIndex:i];
+    [pass setBytes:call length:sizeof call atIndex:7];
+    [pass dispatchThreadgroups:targets threadsPerThreadgroup:MTLSizeMake(layout[0], 1, 1)];
+    [pass setComputePipelineState:k->moments[p->layer]];
+    id<MTLBuffer> translation[] = {k->back_slices[slp], k->back_terms[slp], k->back_order[slp], k->recurrence,
+                                   k->back_gradient, tx, p->coefficients, p->moments};
+    for (int i = 0; i < 8; ++i) [pass setBuffer:translation[i] offset:0 atIndex:i];
+    [pass setBytes:call length:sizeof call atIndex:8];
+    [pass dispatchThreadgroups:targets threadsPerThreadgroup:MTLSizeMake(layout[1], 1, 1)];
+    // A layer without the normals or fm does not read what stands in for them.
+    [pass setComputePipelineState:k->mode_fits[p->layer]];
+    id<MTLBuffer> fit[] = {p->values, lu, pivots, rotated ? normal : lu, rotated ? frame : lu, slp ? fm : lu, p->fits};
+    for (int i = 0; i < 7; ++i) [pass setBuffer:fit[i] offset:0 atIndex:i];
+    [pass setBytes:call length:sizeof call atIndex:7];
+    [pass dispatchThreadgroups:MTLSizeMake(count, (vr + threads[1] - 1) / threads[1], 1)
+         threadsPerThreadgroup:MTLSizeMake(threads[0], 1, 1)];
+    [pass setComputePipelineState:k->mode_rows[p->layer]];
+    id<MTLBuffer> row[] = {p->offsets, p->moments, p->fits, p->inverse, result};
+    for (int i = 0; i < 5; ++i) [pass setBuffer:row[i] offset:0 atIndex:i];
+    [pass setBytes:call length:sizeof call atIndex:5];
+    [pass dispatchThreadgroups:targets threadsPerThreadgroup:MTLSizeMake(layout[2], 1, 1)];
+    [pass endEncoding];
+    return 0;
 }

@@ -7,7 +7,7 @@ module qa16_x86_mod
   public :: qa16_x86_quaternion_factor, qa16_x86_extreme
   public :: qa16_x86_adjoint_update, qa16_x86_quaternion_solve, qa16_x86_quaternion_leaf
   public :: qa16_x86_dlp_translate_edge, qa16_x86_slp_translate_edge, qa16_x86_slpn_translate_edge
-  public :: qa16_x86_dlpn_translate_edge, qa16_x86_dlpnn_translate_edge
+  public :: qa16_x86_dlpn_translate_edge
   public :: qa16_x86_fit_trace3, qa16_x86_edge_harmonics, qa16_x86_dlp_edge_translate, qa16_x86_slp_edge_translate
   public :: qa16_x86_dlp_edge_moments, qa16_x86_dlpn_backward
   public :: qa16_x86_pack_pair, qa16_x86_dlpnn_backward, qa16_x86_sto_slpn_traces
@@ -126,14 +126,6 @@ module qa16_x86_mod
       complex(c_double_complex), intent(out) :: work(*)
     end function
 
-    integer(c_int) function qa16_x86_dlpnn_translate_edge(m,tx,nbd,edge_basis,a,la,mu,line,gas) &
-         bind(C,name='qa16_x86_dlpnn_translate_edge')
-      import :: c_int, c_int64_t, c_double
-      integer(c_int64_t), value :: m, nbd
-      real(c_double), intent(in) :: tx(*), edge_basis(*), a(*), la(*), mu(*)
-      real(c_double), intent(out) :: line(*), gas(*)
-    end function
-
     subroutine qa16_x86_build_matrix(sx,md) bind(C)
       import c_double
       real(c_double), intent(in) :: sx(*)
@@ -207,9 +199,9 @@ module qa16_x86_mod
       real(c_double), intent(inout) :: value(*)
     end subroutine
 
-    integer(c_int32_t) function qa16_x86_quaternion_factor(n,lu,pivots,block_size) bind(C)
+    integer(c_int32_t) function qa16_x86_quaternion_factor(n,lu,pivots) bind(C)
       import c_int32_t,c_double
-      integer(c_int32_t), value :: n,block_size
+      integer(c_int32_t), value :: n
       real(c_double), intent(inout) :: lu(*)
       integer(c_int32_t), intent(out) :: pivots(*)
     end function

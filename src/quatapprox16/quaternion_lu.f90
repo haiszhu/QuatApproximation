@@ -75,12 +75,11 @@ contains
     step=default_block_size
     if (present(block_size)) step=max(1,block_size)
 #elif defined(QUATAPPROX16_LINUX_X86)
-    ! A 16-column panel leaves full 8-row tiles for the order-136 factors.
-    if (.not. present(block_size) .and. n==136) step=16
-    info=qa16_x86_quaternion_factor(n,lu,pivots,step)
-    if (info >= 0) return
+    ! Panels of eight columns with eight real products per update. It declines
+    ! a singular, nonfinite or extremely scaled matrix, which runs below.
+    info=qa16_x86_quaternion_factor(n,lu,pivots)
+    if (info == 0) return
     info=0
-    if (.not. present(block_size)) step=default_block_size
 #endif
     do first=1,n,step
       last=min(first+step-1,n)

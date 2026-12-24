@@ -671,59 +671,6 @@ int qa16_arm_dlpn_translate_edge_ssq(int64_t m, const double *tx, int64_t nbd, c
     return status;
 }
 
-/* The three DLPnn passes use the same fitted density and displacement
- * recurrence. Translate degrees 1:4 explicitly and pack degrees d=0:11
- * of the displacement for the edge maps of translated degrees 5:16. */
-int qa16_arm_dlpnn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *edge_basis,
-                                  const double *a, const double *la, const double *mu, double *line, double *gas)
-{
-    enum { BATCH = QA16_DLP_BATCH, LOW = 8 * QA16_DLP_LOW, MODES = QA16_DLP_MODES };
-    if (m <= 0) return 0;
-    pthread_once(&tables_once, make_tables);
-    degree_block block[NTERMS + 1];
-    const int64_t weight_count = degree_layout(block, 1);
-    const int ld = m < CHUNK ? ((int)m + BATCH - 1) / BATCH * BATCH : CHUNK;
-    const int scratch = (REAL_MODES + IMAG_MODES + LOW) * ld;
-    const size_t fixed = (size_t)weight_count + scratch;
-    if ((uint64_t)m > (SIZE_MAX / sizeof(double) - fixed) / (3 * (LOW + MODES)) - (BATCH - 1)) return 1;
-    const int64_t pitch = (m + BATCH - 1) / BATCH * BATCH;
-    double *weights = calloc(fixed + 3 * pitch * (LOW + MODES), sizeof(double));
-    if (!weights) return 1;
-    double *hr = weights + weight_count, *hi = hr + REAL_MODES * ld, *re = hi + IMAG_MODES * ld;
-    double *low = weights + fixed, *z = low + 3 * pitch * LOW;
-
-    double coeff[4 * NSOURCE];
-    for (int j = 0; j < NSOURCE; ++j) {
-        coeff[4 * j] = a[4 * j];
-        for (int c = 1; c < 4; ++c) coeff[4 * j + c] = -a[4 * j + c];
-    }
-    harmonic_weights(coeff, block, weights, 0);
-
-    for (int64_t j = 0; j < m; j += CHUNK) {
-        const int count = m - j < CHUNK ? (int)(m - j) : CHUNK;
-        displacement_harmonics(count, tx + 3 * j, hr, hi, ld, NTERMS - 1);
-        for (int pass = 0; pass < 3; ++pass) {
-            /* In-place weights 1, d+1, (d+1)(d+2). The Hessian pass
-             * doubles even the constant displacement mode. */
-            if (pass) {
-                for (int d = 0; d < NTERMS; ++d) {
-                    double *r = hr + ld * d * (d + 1) / 2, *i = hi + ld * d * (d - 1) / 2;
-                    for (int k = 0; k < (d + 1) * ld; k += 2)
-                        vst1q_f64(r + k, vmulq_n_f64(vld1q_f64(r + k), d + pass));
-                    for (int k = 0; k < d * ld; k += 2)
-                        vst1q_f64(i + k, vmulq_n_f64(vld1q_f64(i + k), d + pass));
-                }
-            }
-            const int64_t offset = pass * pitch + j;
-            pack_displacements(count, hr, hi, ld, z + offset * MODES);
-            translate_dlp_degrees(count, block, weights, hr, hi, ld, re, low + offset * LOW, QA16_DLP_SPLIT);
-        }
-    }
-    const int status = qa16_arm_dlpnn_split_edge(m, nbd, edge_basis, pitch, low, z, block, weights, la, mu, line, gas);
-    free(weights);
-    return status;
-}
-
 /* The SLPn fit already includes the source normal in the patch frame.
  * Use the same displacement modes for all four quaternion fields. */
 int qa16_arm_slpn_translate_edge(int64_t m, const double *tx, int64_t nbd, const double *sxbd,
@@ -1447,8 +1394,7 @@ float64x2_t dlpnn_second(const dlpnn_sum *s, int n, int p, int c, int l)
 /* W_uv = T^T I_uv + T_u^T I_v + T_v^T I_u + T_uv^T I_0.
  * Translate each I_u once through degree 15 and I_0 once through degree 14.
  * Only T^T I_uv requires a separate translation for each Hessian entry. */
-void qa16_arm_dlpnn_backward_grad(int64_t m, const double *tx, const double *restrict moments,
-                                  double *restrict rows, double *restrict gradient)
+void qa16_arm_dlpnn_backward(int64_t m, const double *tx, const double *restrict moments, double *restrict rows)
 {
     enum { SLOT = 8 * NCOEFF, TARGET = 10 * SLOT };
     static const int axes[6][2] = {{0,0}, {0,1}, {0,2}, {1,1}, {1,2}, {2,2}};
@@ -1464,28 +1410,6 @@ void qa16_arm_dlpnn_backward_grad(int64_t m, const double *tx, const double *res
         for (int axis = 0; axis < 3; ++axis) {
             const int offset = (axis + 1) * SLOT;
             dlpnn_translate(a + offset, b + offset, modes, 1, grad[axis]);
-        }
-        if (gradient) {
-            /* W_u = T^T I_u + T_u^T I_0. All axes share the lowered I_0 translation. */
-            dlpnn_translate(a, b, modes, 1, hess);
-            for (int axis = 0; axis < 3; ++axis) {
-                float64x2_t om[NSOURCE][4] = {0};
-                for (int row = 1; row < NCOEFF; ++row) {
-                    const int r = 8 * row + (axis + 1) * SLOT;
-                    accumulate_dlp_row(row, a + r, b + r, h, om);
-                }
-                for (int n = 1; n <= NTERMS; ++n)
-                    for (int p = 1; p <= n; ++p) {
-                        const int k = n * (n - 1) / 2 + p - 1;
-                        for (int c = 0; c < 4; ++c) {
-                            const float64x2_t sum = om[k][c] + dlpnn_first(hess, n - 1, p, c, axis);
-                            const float64x2_t value = vmulq_n_f64(sum, col_factor[0][k]);
-                            double *dst = gradient + j + m * (k + NSOURCE * (c + 4 * axis));
-                            if (both) vst1q_f64(dst, value);
-                            else vst1q_lane_f64(dst, value, 0);
-                        }
-                    }
-            }
         }
         dlpnn_weight_modes(h, 2, modes);
         dlpnn_translate(a, b, modes, 2, hess);
@@ -1511,11 +1435,6 @@ void qa16_arm_dlpnn_backward_grad(int64_t m, const double *tx, const double *res
                 }
         }
     }
-}
-
-void qa16_arm_dlpnn_backward(int64_t m, const double *tx, const double *moments, double *rows)
-{
-    qa16_arm_dlpnn_backward_grad(m, tx, moments, rows, NULL);
 }
 
 /* ---- Stokes DLP traction, forward LocLoc. ----
