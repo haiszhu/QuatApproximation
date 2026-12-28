@@ -160,6 +160,15 @@ inline void edge_moments(float3 d, thread const float *s, thread const float *w,
         }
     }
 }
+#if EQUATION != 2
+// Step 4 one by one leaves one array, fit(FIT,P), for step 7: the moments of a patch, then the coefficients, those of the density
+// for Laplace and those of the 36 modes for Helmholtz. The merged kernels have an array for each.
+typedef conditional_t<EQUATION == LAPLACE, float, float4> Column;
+enum {
+    COLUMNS = EQUATION == LAPLACE ? 1 : NV / 4,
+    MOMENTS = NM * NE,
+    FIT = MOMENTS + (NC * COLUMNS * int(sizeof(Column) / 4) + 3) / 4 * 4
+};
 kernel void edge_tables(device const Patch *patches [[buffer(0)]], device float *values [[buffer(1)]],
                         device float *moments [[buffer(2)]], constant Call &call [[buffer(3)]],
                         uint2 q [[thread_position_in_grid]])
@@ -169,10 +178,11 @@ kernel void edge_tables(device const Patch *patches [[buffer(0)]], device float 
     float s[NS], w[NS], z[NM];
     edge_harmonics(load(p.y[q.x]), d, s, w);
     edge_moments(d, s, w, z);
-    device float *v = values + 2 * NS * (NE * q.y + q.x), *o = moments + NM * (NE * q.y + q.x);
+    device float *v = values + 2 * NS * (NE * q.y + q.x), *o = moments + (SEPARATE ? FIT : MOMENTS) * q.y + NM * q.x;
     for (int k = 0; k < NS; ++k) { v[2 * k] = s[k]; v[2 * k + 1] = w[k]; }
     for (int k = 0; k < NM; ++k) o[k] = z[k];
 }
+#endif
 
 // Fit the 36 Koornwinder modes on one patch: a threadgroup of 72 threads, one
 // for each column of the matrix and one for each mode. A mode, unlike the unit
@@ -252,7 +262,11 @@ kernel void fit(device const Patch *patches [[buffer(0)]], device const float *v
         for (int k = 0; k < NB; ++k) u[k] = float4(k < 49 ? g[k % 49] : 0, f[k].x);
     } else for (int k = 0; k < NB; ++k) u[k] = LAYER == SLPN ? float4(f[k].yzw, 0) : float4(f[k].x, 0, 0, 0);
     const float scale = PI4 * (LAYER == DLP || LAYER == DLPN ? -p.orientation : LAYER == SLP ? 1 / p.alpha : 1);
+#if SEPARATE && EQUATION == 1
+    device float *out = coefficients + FIT * group + MOMENTS + mode;
+#else
     device float *out = coefficients + NC * NV * group + mode;
+#endif
     for (int k = 0; k < NB; ++k)
         for (int j = 0; j < K; ++j) out[NV * (K * k + j)] = scale * u[k][j];
     for (int i = 0; i < NE; ++i) {
@@ -276,3 +290,300 @@ kernel void fit(device const Patch *patches [[buffer(0)]], device const float *v
         }
     }
 }
+
+#if EQUATION == 0 && SEPARATE
+// The Laplace fit of a density, a thread a coefficient: the modes' coefficients by those of the density.
+kernel void fit_density8(device const float4 *coefficients [[buffer(0)]], device const float4 *sigma [[buffer(1)]],
+                         constant Tables &tables [[buffer(2)]], device float *fits [[buffer(3)]],
+                         uint2 q [[thread_position_in_grid]])
+{
+    device const float4 *c = coefficients + NV / 4 * (NC * q.y + q.x), *s = sigma + NV / 4 * q.y;
+    float sum = 0;
+    for (int m = 0; m < NV; ++m) {
+        float v = 0;
+        for (int j = 0; j < NV / 4; ++j) v += dot(load4(tables.to_mode[m] + 4 * j), s[j]);
+        sum += c[m / 4][m % 4] * v;
+    }
+    fits[FIT * q.y + MOMENTS + q.x] = sum;
+}
+#endif
+
+#if EQUATION == 2
+// ---- The Stokes fits of a density. ----
+//
+// With N the normal of the edges' winding, a the target's normal, grad the
+// surface gradient, F_j = grad f_j, k = div N, V = r/R^3, Q = r r/R^3,
+// T = r r r/R^5, C[m] the Cauchy integral of the quaternion density m, F its fit,
+//   4 pi C[m] = Omega F + int [N[F0] + y'.f, N[f] - y' F0 - y' x f]/R dt,
+// and for v = f and g = sum N_j F_j - (div f) N
+//   W[v] = grad(N.v) + (div v - k N.v) N,
+// the velocities and tractions of the density f are
+//   8 pi S    = Phi4 - x_m Phi_m:  Phi_m = 4 pi grad S[f_m],  Phi4_i = 4 pi (S[f_i] + d_i S[y.f]),
+//   4 pi D    = -Phi4 + x_m Phi_m + int y' x Q f dt:
+//               Phi_m = 4 pi vec C[F_m],  Phi4_i = 4 pi (C_0[f_i] + C_i[sum y_j F_j]),
+//   4 pi t[S] = a_m Phi_m - (a.x) Phi4 - int (y'.(N x f) Q a + (N.f) y' x Q a) dt:
+//               Phi4 = 4 pi vec C[W[f]],  Phi_mi = 4 pi (C_i[y_m W[f] + s e_m + (f_m - 2 N_m s) N] + C_m[f_i N]),
+//   4 pi t[D] = a_m Phi_m - 2 (a.x) Phi4 + int ((a.V) q + (a.q) V - (a.p) f - (a.f) p
+//               - 2 (y'.(N x g) Q a + s y' x Q a) - 6 (T a) q) dt,  p = V x y',  q = y' x f:
+//               Phi4 = 4 pi vec C[W[g]],
+//               Phi_mi = 4 pi (C_i[2 y_m W[g] + 2 s e_m + (g_m - 4 N_m s) N - F_m] + C_m[g_i N - F_i]),
+// with s = N.v. grad S[s] is the vector part of C[[0,s N]]. So a layer is
+// sums of twelve functions Phi of the target, in the integrals of the harmonics
+// and the weights of 1/R, and an integral over the edges.
+
+enum {
+    FITS = LAYER == SLP ? 4 : 7,                    // densities to fit
+    // The group's float4: the twelve functions' coefficients, by harmonic and
+    // edge node, the edges' densities at the nodes and as powers of t, and room
+    // for the steps on the way. A step has its input and its output there.
+    COEFFICIENT = 0,
+    LINES = 3 * (NB + NE),
+    ROOM = LINES + (LAYER == SLP ? 0 : 4 * NE),
+    MOMENT = ROOM,                                  // [edge node][NM/4], when the rest is done
+    INPUT = ROOM,                                   // [fit][node], then the fits' quaternions
+    MODES = INPUT + NV * FITS,                      // [fit][mode]
+    DENSITY = MODES + NV * FITS,                    // f, f less that of the first node, g
+    POTENTIAL = INPUT + NV * FITS,                  // for the SLP, [3][node], then fits
+    FIELD = LAYER == SLP ? POTENTIAL + 3 * NV : MODES, // [fit][64], then for the SLP [3][81]
+    FIT = MOMENT + NE * NM / 4                      // what step 7 takes: the coefficients, the lines and the moments
+};
+
+// N at a node, less e3: a difference of the normals has no large part.
+inline float3 tilt(device const Patch &p, int j)
+{
+    const float3 n = p.orientation * load(p.n[j]);
+    return float3(n.xy, n.z > 0 ? -dot(n.xy, n.xy) / (1 + n.z) : n.z - 1);
+}
+// The dual vectors of the parameters at a node: grad = A d/du + B d/dv.
+inline void dual(device const Patch &p, constant Tables &t, int j, float3 n, thread float3 &a, thread float3 &b)
+{
+    float3 xu = 0, xv = 0;
+    for (int i = 0; i < NV; ++i) { xu += t.du[j][i] * load(p.x[i]); xv += t.dv[j][i] * load(p.x[i]); }
+    a = cross(xv, n);
+    b = cross(n, xu);
+    const float jacobian = dot(xu, a);
+    a /= jacobian;
+    b /= jacobian;
+}
+// The columns grad v_l of a density.
+inline float3x3 surface_gradient(constant Tables &t, int j, threadgroup const float4 *v, float3 a, float3 b)
+{
+    float3 u = 0, w = 0;
+    for (int i = 0; i < NV; ++i) { u += t.du[j][i] * (v[i] - v[0]).xyz; w += t.dv[j][i] * (v[i] - v[0]).xyz; }
+    return float3x3(u.x * a + w.x * b, u.y * a + w.y * b, u.z * a + w.z * b);
+}
+
+// The densities to fit at the nodes and those of the edges' integrals. false
+// is the first step, for the DLPn's g.
+inline void surface_density(device const Patch &p, constant Tables &t, int j, bool last, threadgroup float4 *g)
+{
+    threadgroup const float4 *f = g + DENSITY, *df = f + NV;
+    threadgroup float4 *q = g + INPUT + j, *second = g + DENSITY + 2 * NV;
+    const float3 n = p.orientation * load(p.n[j]), y = load(p.x[j]), fj = f[j].xyz;
+    if (LAYER == SLP) {
+        for (int m = 0; m < 3; ++m) q[NV * m] = float4(0, fj[m] * n);
+        q[3 * NV] = float4(0, dot(y, fj) * n);
+        return;
+    }
+    float3 a, b;
+    dual(p, t, j, n, a, b);
+    const float3x3 df_j = surface_gradient(t, j, df, a, b);
+    if (LAYER == DLP) {
+        for (int m = 0; m < 3; ++m) {
+            q[NV * m] = float4(fj[m], 0, 0, 0);
+            q[NV * (3 + m)] = float4(0, df_j[m]);
+        }
+        q[(6 % FITS) * NV] = float4(0, df_j * y);
+        return;
+    }
+    if (!last) {
+        second[j] = float4(df_j * n - (df_j[0].x + df_j[1].y + df_j[2].z) * n, 0);
+        return;
+    }
+    const float3 v = LAYER == DLPN ? second[j].xyz : fj;
+    const float3x3 dv = LAYER == DLPN ? surface_gradient(t, j, second, a, b) : df_j;
+    float3 u = 0, w = 0;
+    for (int i = 0; i < NV; ++i) { const float3 c = tilt(p, i); u += t.du[j][i] * c; w += t.dv[j][i] * c; }
+    const float3x3 dn(u.x * a + w.x * b, u.y * a + w.y * b, u.z * a + w.z * b);
+    const float s = dot(n, v), times = LAYER == DLPN ? 2 : 1;
+    const float3 W = dn * v + dv * n + (dv[0].x + dv[1].y + dv[2].z - (dn[0].x + dn[1].y + dn[2].z) * s) * n;
+    q[(6 % FITS) * NV] = float4(0, W);
+    for (int m = 0; m < 3; ++m) {
+        float3 e = 0;
+        e[m] = times * s;
+        const float3 less = LAYER == DLPN ? df_j[m] : 0;
+        q[NV * m] = float4(0, times * y[m] * W + e + (v[m] - 2 * times * n[m] * s) * n - less);
+        q[NV * (3 + m)] = float4(0, v[m] * n - less);
+    }
+}
+// At edge node i: f for the DLP, y'.(N x f) and N.f for t[S], f, y'.(N x g) and N.g for t[D].
+inline void edge_density(device const Patch &p, constant Tables &t, int i, threadgroup float4 *g)
+{
+    threadgroup const float4 *f = g + DENSITY, *df = f + NV, *second = df + NV;
+    float3 v = 0, u = 0, n = 0;
+    for (int j = 0; j < NV; ++j) {
+        const float c = t.edge[i][j];
+        v += c * df[j].xyz;
+        if (LAYER == DLPN) u += c * second[j].xyz;
+        if (LAYER != DLP) n += c * tilt(p, j);
+    }
+    v += f[0].xyz;
+    n = normalize(n + float3(0, 0, 1));
+    if (LAYER == SLPN) u = v;
+    g[LINES + 2 * i] = float4(v, dot(load(p.dy[i]), cross(n, u)));
+    g[LINES + 2 * i + 1] = dot(n, u);
+}
+
+// The coefficients of the Phi from the fits' fields, at the harmonics or at an
+// edge node: value has the field's, or its y' forms and N there.
+inline void combine(threadgroup float4 *c, int fit, float4 value)
+{
+    const float3 v = value.yzw;
+    if (LAYER == SLP || LAYER == DLP) {
+        const int m = LAYER == SLP ? fit : fit - 3;
+        if (m >= 0 && m < 3) c[m].xyz += v;
+        else if (m == 3) for (int i = 0; i < 3; ++i) c[i].w += v[i];
+        else c[fit].w += value.x;
+        return;
+    }
+    if (fit < 3) c[fit].xyz += v;
+    else if (fit < 6) for (int m = 0; m < 3; ++m) c[m][fit - 3] += v[m];
+    else for (int i = 0; i < 3; ++i) c[i].w += v[i];
+}
+
+// The threads of a group take the density of a patch through its fits to what step 7 needs, the first FIT of g.
+// fit(4,36,36) is the inverse of the fits.
+inline void fit_density(device const Patch &p, constant Tables &tables, device const float *density,
+                        device const float4 *fit, threadgroup float4 *g, uint id, uint threads)
+{
+#define STEP threadgroup_barrier(mem_flags::mem_threadgroup)
+#define SHARE(i, count) for (int i = id; i < count; i += threads)
+    SHARE(j, NV) {
+        const float3 f = load(density + 3 * j);
+        g[DENSITY + j] = float4(to_axes(p, f), 0);
+        g[DENSITY + NV + j] = float4(to_axes(p, f - load(density)), 0);
+    }
+    STEP;
+    if (LAYER == DLPN) {
+        SHARE(j, NV) surface_density(p, tables, j, false, g);
+        STEP;
+    }
+    SHARE(j, NV) surface_density(p, tables, j, true, g);
+    if (LAYER != SLP) SHARE(i, NE) edge_density(p, tables, i, g);
+    STEP;
+    if (LAYER != SLP)
+        SHARE(i, 2 * NE) {
+            const int e = i / 16, k = i / 2 % 8;
+            float4 v = 0;
+            for (int j = 0; j < 8; ++j) v += tables.power[k][j] * g[LINES + 16 * e + 2 * j + i % 2];
+            g[LINES + 2 * NE + i] = v;
+        }
+    // To the modes and to the fits' quaternions.
+    SHARE(i, FITS * NV) {
+        float4 v = 0;
+        for (int j = 0; j < NV; ++j) v += tables.to_mode[i % NV][j] * g[INPUT + i - i % NV + j];
+        g[MODES + i] = v;
+    }
+    STEP;
+    SHARE(i, FITS * NV) {
+        float4 v = 0;
+        for (int m = 0; m < NV; ++m) v += mul(fit[NV * m + i % NV], g[MODES + i - i % NV + m]);
+        g[INPUT + i] = v;
+    }
+    STEP;
+    if (LAYER == SLP) {
+        // The potentials are Phi - Psi: Psi is the fit of Phi's values at the nodes.
+        SHARE(j, NV) {
+            float b[NS];
+            harmonics<TOP>(load(p.x[j]), b);
+            for (int r = 0; r < 3; ++r) {
+                float4 v = 0;
+                for (int n = 1, k = 0; n <= 8; ++n)
+                    for (int m = 1; m <= n; ++m, ++k) v += FACT[n] * b[(n * n + 2 * m) % NS] * g[INPUT + NV * r + k];
+                g[FIELD + NV * r + j] = v;
+            }
+        }
+        STEP;
+        SHARE(i, 3 * NV) {
+            float4 v = 0;
+            for (int j = 0; j < NV; ++j) v += tables.to_mode[i % NV][j] * g[FIELD + i - i % NV + j];
+            g[FIELD + 3 * NV + i] = v;
+        }
+        STEP;
+        SHARE(i, 3 * NV) {
+            float4 v = 0;
+            for (int m = 0; m < NV; ++m) v += mul(fit[NV * m + i % NV], g[FIELD + 3 * NV + i - i % NV + m]);
+            g[(LAYER == SLP ? POTENTIAL : 0) + i] = v;
+        }
+        STEP;
+    }
+    // The fields of the fits.
+    SHARE(r, FITS) {
+        float4 a[NV], f[64];
+        for (int k = 0; k < NV; ++k) a[k] = g[INPUT + NV * r + k];
+        monogenic(a, f);
+        for (int k = 0; k < 64; ++k) g[FIELD + 64 * r + k] = f[k];
+        if (LAYER != SLP || r == 3) continue;
+        threadgroup float4 *o = g + FIELD + 64 * FITS + NS * r;
+        for (int k = 0; k < NV; ++k) a[k] = g[POTENTIAL + NV * r + k];
+        monogenic(a, f);
+        for (int k = 0; k < NS; ++k) o[k] = k < 64 ? -f[k % 64] : 0;
+        for (int n = 1, k = 0; n <= 8; ++n)
+            for (int m = 1; m <= n; ++m, ++k) o[(n * n + 2 * m) % NS] += FACT[n] * g[INPUT + NV * r + k];
+    }
+    STEP;
+    SHARE(k, NB) {
+        threadgroup float4 *c = g + COEFFICIENT + 3 * k;
+        for (int i = 0; i < 3; ++i) c[i] = 0;
+        if (k < 64) for (int r = 0; r < FITS; ++r) combine(c, r, g[FIELD + 64 * r + k]);
+        if (LAYER == SLP) for (int i = 0; i < 3; ++i) c[i].w += g[FIELD + 64 * FITS + NS * i + k].x;
+    }
+    SHARE(i, NE) {
+        const float3 d = load(p.dy[i]);
+        float s[NS], w[NS];
+        edge_harmonics(load(p.y[i]), d, s, w);
+        threadgroup float4 *c = g + COEFFICIENT + 3 * (NB + i);
+        for (int j = 0; j < 3; ++j) c[j] = 0;
+        for (int r = 0; r < FITS; ++r) {
+            float4 at = 0, e = 0;
+            for (int k = 0; k < 64; ++k) { at += s[k] * g[FIELD + 64 * r + k]; e += w[k] * g[FIELD + 64 * r + k]; }
+            combine(c, r, float4(e.x + dot(d, at.yzw), e.yzw - d * at.x - cross(d, at.yzw)));
+        }
+        if (LAYER != SLP) continue;
+        for (int j = 0; j < 3; ++j) {
+            float4 at = 0;
+            float e = 0;
+            for (int k = 0; k < NS; ++k) {
+                const float4 f = g[FIELD + 64 * FITS + NS * j + k];
+                at += s[k] * f;
+                e += w[k] * f.x;
+            }
+            c[j].w += e + dot(d, at.yzw);
+        }
+    }
+    STEP;
+    SHARE(i, NE) {
+        const float3 d = load(p.dy[i]);
+        float s[NS], w[NS], z[NM];
+        edge_harmonics(load(p.y[i]), d, s, w);
+        edge_moments(d, s, w, z);
+        for (int k = 0; k < NM / 4; ++k) g[MOMENT + NM / 4 * i + k] = float4(z[4 * k], z[4 * k + 1], z[4 * k + 2], z[4 * k + 3]);
+    }
+    STEP;
+#undef STEP
+#undef SHARE
+}
+
+#if SEPARATE
+// Step 4, for all patches, a threadgroup a patch: fits(4,FIT,P).
+kernel void fit_density8(device const Patch *patches [[buffer(0)]], device const float4 *inverse [[buffer(1)]],
+                         device const float *sigma [[buffer(2)]], constant Tables &tables [[buffer(3)]],
+                         device float4 *fits [[buffer(4)]], threadgroup float4 *g [[threadgroup(0)]],
+                         uint patch [[threadgroup_position_in_grid]], uint id [[thread_position_in_threadgroup]],
+                         uint threads [[threads_per_threadgroup]])
+{
+    fit_density(patches[patch], tables, sigma + 3 * NV * patch, inverse + ulong(NV * NV) * patch, g, id, threads);
+    for (int i = id; i < FIT; i += threads) fits[FIT * patch + i] = g[i];
+}
+#endif
+#endif

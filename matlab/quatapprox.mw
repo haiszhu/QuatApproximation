@@ -1,0 +1,81 @@
+$ void pg_gpu_reserve(double bytes, int64_t *address);
+$ int qa_translate_edge_integrand_r64_mex_();
+$ int qa_build_fit_r64_mex_();
+
+@function fit = qa_build_fit_r64_mex(ikernel,ref,device,npatches,frame,nv,sx,snx,rts,rps,r_vert,nr,edge,deriv,nd,nf,f)
+% Step 4: fit the densities f of every patch, in its own frame.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4, nor for the Laplace DLPnn.
+persistent told
+address = ref.qa; nodes = nv*npatches; corners = 3*npatches; samples = 3*nr*npatches; densities = nv*nf*npatches;
+if isscalar(frame)   % on the GPU: every array is an address
+  bytes = 4*ref.nfit(ikernel,2)*npatches;   % 1: the step makes its arrays
+# pg_gpu_reserve(double bytes, output int64_t[1] fit);
+# qa_build_fit_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t frame, int[1] nv, int64_t sx, int64_t snx, int64_t rts, int64_t rps, int64_t r_vert, int[1] nr, int64_t edge, int64_t deriv, int[1] nd, int[1] nf, int64_t f, int64_t fit, output int[1] info);
+else
+  nfit = ref.nfit(ikernel);
+  fit = zeros(nfit,npatches);
+  f = reshape(f,nd,densities);
+  if device ~= 0, info = -3; else
+# qa_build_fit_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, double[13,npatches] frame, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[3,nodes] rts, double[3,nodes] rps, double[3,corners] r_vert, int[1] nr, double[3,samples] edge, double[3,samples] deriv, int[1] nd, int[1] nf, double[nd,densities] f, inout double[nfit,npatches] fit, output int[1] info);
+  end
+end
+if info == -3, text = sprintf('qa_build_fit_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','qa_build_fit_r64: info = %d',info); end
+end
+
+@function fit = qa_build_fit_map_r64_mex(ikernel,ref,device,npatches,frame,nv,sx,snx,rts,rps,r_vert,nr,edge,deriv,nin)
+% Step 4 of the matrix: the fits of all unit densities.
+% CPU: written. GPU: not written yet, matrices there come after the apply.
+persistent told
+nfit = ref.nmap(ikernel);
+address = ref.qa; nodes = nv*npatches; corners = 3*npatches; samples = 3*nr*npatches;
+fit = zeros(nfit,npatches);
+if device ~= 0, info = -3; else
+# FORTRAN qa_build_fit_map_r64_mex(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, double[13,npatches] frame, int[1] nv, double[3,nodes] sx, double[3,nodes] snx, double[3,nodes] rts, double[3,nodes] rps, double[3,corners] r_vert, int[1] nr, double[3,samples] edge, double[3,samples] deriv, int[1] nin, inout double[nfit,npatches] fit, output int[1] info);
+end
+if info == -3, text = sprintf('qa_build_fit_map_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','qa_build_fit_map_r64: info = %d',info); end
+end
+
+@function [nc,uc] = qa_translate_edge_integrand_r64_mex(ikernel,ref,device,npatches,local_start,m,tx,group,frame,qhat,nr,edge,deriv,nd,nf,fit,rfc,troot,weff1,weff3,weff5,correction,omega,tnx)
+% Step 7: the integrals over the edges, in the frame of each patch.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4, nor for the Laplace DLPnn.
+persistent told
+nc = ref.nc(ikernel); nfit = ref.nfit(ikernel); ng = ref.ng; ncorr = ref.ncorr;
+address = ref.qa; npatches1 = npatches+1; samples = 3*nr*npatches; roots = 3*m; results = nf*m;
+if isscalar(tx)   % on the GPU: every array is an address
+  bytes = 4*nc*nf*m*(ref.nfit(ikernel,2) ~= 1);
+# pg_gpu_reserve(double bytes, output int64_t[1] uc);
+# qa_translate_edge_integrand_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t local_start, int64_t[1] m, int64_t tx, int64_t group, int64_t frame, int64_t qhat, int[1] nr, int64_t edge, int64_t deriv, int[1] nd, int[1] nf, int64_t fit, int64_t rfc, int64_t troot, int64_t weff1, int64_t weff3, int64_t weff5, int64_t correction, int64_t omega, int[1] nc, int64_t uc, output int[1] info, int64_t tnx);
+else
+  if isempty(tnx), tnx = zeros(3,m); end
+  uc = zeros(nc,results);
+  troot = complex(troot); correction = complex(correction);
+  if device ~= 0, info = -3; else
+# qa_translate_edge_integrand_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, int[m] group, double[13,npatches] frame, double[3,npatches] qhat, int[1] nr, double[3,samples] edge, double[3,samples] deriv, int[1] nd, int[1] nf, double[nfit,npatches] fit, int64_t[3,m] rfc, dcomplex[3,m] troot, double[ng,roots] weff1, double[ng,roots] weff3, double[ng,roots] weff5, dcomplex[ncorr,roots] correction, double[m] omega, int[1] nc, inout double[nc,results] uc, output int[1] info, double[3,m] tnx);
+  end
+  uc = reshape(uc,nc,nf,m);
+end
+if info == -3, text = sprintf('qa_translate_edge_integrand_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','qa_translate_edge_integrand_r64: info = %d',info); end
+end
+
+@function [nc,near] = qa_edge_translate_r64_mex(ikernel,ref,device,npatches,local_start,m,tx,group,frame,qhat,nr,edge,deriv,nin,fit,rfc,troot,weff1,weff3,weff5,correction,omega,tnx)
+% Step 7 of the matrix: the rows of those integrals.
+% CPU: written. GPU: not written yet, matrices there come after the apply.
+persistent told
+nc = ref.nc(ikernel); nnear = nc*ref.nd(ikernel)*ref.nv; nfit = ref.nmap(ikernel); ng = ref.ng; ncorr = ref.ncorr;
+address = ref.qa; npatches1 = npatches+1; samples = 3*nr*npatches; roots = 3*m;
+if isempty(tnx), tnx = zeros(3,m); end
+near = zeros(nnear,m);
+troot = complex(troot); correction = complex(correction);
+if device ~= 0, info = -3; else
+# FORTRAN qa_edge_translate_r64_mex(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, int[m] group, double[13,npatches] frame, double[3,npatches] qhat, int[1] nr, double[3,samples] edge, double[3,samples] deriv, int[1] nin, double[nfit,npatches] fit, int64_t[3,m] rfc, dcomplex[3,m] troot, double[ng,roots] weff1, double[ng,roots] weff3, double[ng,roots] weff5, dcomplex[ncorr,roots] correction, double[m] omega, int[1] nc, inout double[nnear,m] near, output int[1] info, double[3,m] tnx);
+end
+if info == -3, text = sprintf('qa_edge_translate_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','qa_edge_translate_r64: info = %d',info); end
+end

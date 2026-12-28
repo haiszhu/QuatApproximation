@@ -18,21 +18,21 @@ int qa4_lap3d_build_fit(const double *sx, const double *snx, const double *sxbd,
  * DLPnn's with int t^k/R^5 dt, k = 0:5, for rfc < 4, 10 and 16 x 3 x m; troot,
  * correction and w1 then hold the pairs with rfc = 4 alone, edge by edge. The
  * DLPn without correction is the SLP's gradient, with moments 4 x 3 x m. */
-int qa4_dlp_edge_integration(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_lap3ddlp_translate_edge_integrand(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
                              const double *a, const int32_t *harmonic_index, const double *harmonic_value,
                              const int32_t *adjoint_first, const int32_t *adjoint_term, const double *adjoint_value,
                              const double *tgl, const double *w1, const double *omega, const double *moments, double *pot);
-int qa4_slp_edge_integration(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_lap3dslp_translate_edge_integrand(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
                              const double *f, const double *tgl, const double *w1, const double *omega, int64_t nm,
                              const double *moments, double *pot);
-int qa4_slpn_edge_integration(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_lap3dslpn_translate_edge_integrand(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
                               const double *a, const int32_t *harmonic_index, const double *harmonic_value,
                               const int32_t *adjoint_first, const int32_t *adjoint_term, const double *adjoint_value,
                               const double *tgl, const double *w1, const double *omega, const double *moments, double *grad);
-int qa4_dlpn_edge_integration(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_lap3ddlpn_translate_edge_integrand(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
                               const double *f, const double *tgl, const int64_t *rfc, const double *troot,
                               const double *correction, const double *w1, const double *omega, const double *moments, double *grad);
-int qa4_dlpnn_edge_integration(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_lap3ddlpnn_translate_edge_integrand(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
                                const double *f, const double *tgl, const int64_t *rfc, const double *troot,
                                const double *correction, const double *w1,
                                const double *omega, const double *moments, double *hess);
@@ -42,7 +42,7 @@ int qa4_dlpnn_edge_integration(int64_t m, const double *tx, const double *sxbd, 
 int qa4_sto3d_build_fit(int32_t ikernel, const double *sx, const double *snx, const double *rts, const double *rps,
                         const double *sxbd, const double *dsxbd, const double *du, const double *dv, const double *edge_p, int32_t nc,
                         const double *f, double *c, double *e, double *v);
-int qa4_sto3d_edge_integration(int32_t ikernel, int64_t m, const double *tx, const double *tnx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_sto3d_translate_edge_integrand(int32_t ikernel, int64_t m, const double *tx, const double *tnx, const double *sxbd, const double *dsxbd, int32_t nc,
                                const double *c, const double *e, const double *v, const double *tgl, const int64_t *rfc,
                                const double *troot, const double *correction, const double *w1,
                                const double *omega, const double *moments, double *u);

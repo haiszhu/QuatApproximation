@@ -1,6 +1,38 @@
 ! Order 8: the Laplace and Stokes fits and edge integrals. Each is one vector routine in C, fit_vr8.c and edges_vr8.c of
 ! the platform's folder, with its formulas there. quatapprox.f90 gives them the names that all orders share.
 
+! ======== On a GPU ========
+
+! Steps 4 and 7, where each array is an address on the device: linux_cuda/steps_vr8.cu, in FP64 with the densities in FP32, and
+! apple_metal/quatapprox_vr8.m, all in FP32. They return -3 where there is no code yet, as at order 4. The arguments from
+! tables on are for Metal only: CUDA has them in frame and rfc. linux_cuda/steps_vr16.cu and
+! apple_metal/quatapprox_vr16.m have order 16.
+module qa8_gpu_mod
+  use iso_c_binding, only: c_int,c_int64_t,c_double,c_double_complex,c_ptr
+  implicit none
+  interface
+    integer(c_int) function qa8_gpu_build_fit_r64(ikernel,nv,npatches,frame,f,fit,tables) bind(C)
+      import :: c_int,c_double,c_ptr
+      integer(c_int),intent(in) :: ikernel,nv,npatches
+      real(c_double),intent(in) :: frame(*),f(*)
+      real(c_double),intent(inout) :: fit(*)
+      type(c_ptr),value :: tables
+    end function
+    integer(c_int) function qa8_gpu_translate_edge_integrand_r64(ikernel,nv,npatches,m,local_start,tx,group,frame,fit,rfc,omega, &
+        uc,tnx,tables,troot,weff1,weff3) bind(C)
+      import :: c_int,c_int64_t,c_double,c_double_complex,c_ptr
+      integer(c_int),intent(in) :: ikernel,nv,npatches,group(*)
+      integer(c_int64_t),intent(in) :: m,local_start(*),rfc(*)
+      real(c_double),intent(in) :: tx(*),frame(*),fit(*),omega(*)
+      real(c_double),intent(inout) :: uc(*)
+      real(c_double),intent(in),optional :: tnx(*)
+      type(c_ptr),value :: tables
+      complex(c_double_complex),intent(in) :: troot(*)
+      real(c_double),intent(in) :: weff1(*),weff3(*)
+    end function
+  end interface
+end module
+
 ! ======== Laplace ========
 
 ! FP64 order-8 Laplace layers.

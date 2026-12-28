@@ -315,7 +315,9 @@ __device__ __forceinline__ Q<T> refined(const T *grad, const T *lu, Q<T> rhs,
     return {v.r+c.r,v.i+c.i,v.j+c.j,v.k+c.k};
 }
 
-template<bool slp,bool slpn=false,bool vector_rhs=false,int columns=1,bool qr8=false,class T>
+// polynomials: sigma(136,136) has the same densities for every patch, and a row of blocks takes the next columns. One solve
+// without refinement, as on the CPU, because the rows of a matrix come from these fits.
+template<bool slp,bool slpn=false,bool vector_rhs=false,int columns=1,bool qr8=false,bool polynomials=false,class T>
 __global__ void fit(const T *__restrict__ grad, const T *__restrict__ sigma,
                     const T *__restrict__ factors, const int *__restrict__ pivots,
                     const int *__restrict__ info, T *__restrict__ a,
@@ -325,21 +327,21 @@ __global__ void fit(const T *__restrict__ grad, const T *__restrict__ sigma,
     if (info[p] != 0) return;
     // Adjacent lanes handle all columns of the same row, sharing LU
     // and gradient loads. Pad the shared slabs to separate their banks.
-    static_assert(columns==1 || (vector_rhs && std::is_same_v<T,double>));
+    static_assert(columns==1 || ((vector_rhs || polynomials) && std::is_same_v<T,double>));
     constexpr int pitch=n+(columns>1);
     const int i=threadIdx.x/columns, c=threadIdx.x%columns;
-    const size_t patch=p+size_t(c)*gridDim.x;
+    const size_t column=blockIdx.y*columns+c,patch=p+column*gridDim.x;
     static_assert(!qr8 || (columns==1 && std::is_same_v<T,float>));
     __shared__ Q<T> rows[columns][pitch], solutions[columns][pitch];
     Q<T> *solved=rows[c], *x=solutions[c];
     __shared__ int swaps[n];
     __shared__ Q<T> tile[!qr8 && std::is_same_v<T,float> ? n : 1][tile_width+1];
-    const T density = vector_rhs ? T(0) : sigma[p*n+i];
+    const T density = vector_rhs ? T(0) : sigma[(polynomials ? column : p)*n+i];
     Diagonal<T> diag;
     int dst=i;
     if constexpr(!qr8) {
         factors += p*4*n*n;
-        grad += p*3*n*n;
+        if constexpr(!polynomials) grad += p*3*n*n;
         if(c==0) swaps[i]=pivots[p*n+i]-1;
         diag.prepare(load(factors,i,i));
         __syncthreads();
@@ -352,6 +354,7 @@ __global__ void fit(const T *__restrict__ grad, const T *__restrict__ sigma,
     }
     auto solve_rhs=[&](Q<T> b) {
         if constexpr(qr8) return solve_qr8(reinterpret_cast<const F*>(factors)+p*qr_size,b,i,x);
+        else if constexpr(polynomials) return solve<false>(factors,b,diag,solved,tile,i);
         else return refined(grad,factors,b,diag,i,dst,solved,x,tile);
     };
     Q<T> rhs{density,0,0,0};
@@ -377,6 +380,11 @@ __global__ void fit(const T *__restrict__ grad, const T *__restrict__ sigma,
         constexpr int width=qr8 ? modes : n;
         for(int j=0;j<width;++j) {
             const T h=-fm[(p*width+j)*n+i];
+            if constexpr(polynomials) {
+                r.hi=fma(h,x[j].r,r.hi); a1.hi=fma(h,x[j].i,a1.hi);
+                a2.hi=fma(h,x[j].j,a2.hi); a3.hi=fma(h,x[j].k,a3.hi);
+                continue;
+            }
             r.add(h,x[j].r); a1.add(h,x[j].i);
             a2.add(h,x[j].j); a3.add(h,x[j].k);
         }
@@ -479,6 +487,27 @@ extern "C" cudaError_t qa16_cuda_vector_fit_many_r64(int count,int nrhs,const do
     return cudaGetLastError();
 }
 
+extern "C" cudaError_t qa16_cuda_polynomial_fit_r64(int count,int kind,const double *values,const double *lu,const int *pivots,
+    const int *info,const double *normal,const double *frame,const double *fm,double *a,cudaStream_t stream)
+{
+    constexpr int columns=4;
+    if(!count) return cudaSuccess;
+    if(count<0 || !values || !lu || !pivots || !info || !a || (kind!=QA16_FIT_SCALAR && (!normal || !frame))) return cudaErrorInvalidValue;
+    const dim3 blocks(count,n/columns);
+    const double *none=nullptr;
+    switch(kind) {
+    case QA16_FIT_SCALAR:
+        fit<false,false,false,columns,false,true><<<blocks,columns*n,0,stream>>>(none,values,lu,pivots,info,a); break;
+    case QA16_FIT_NORMAL:
+        fit<false,true,false,columns,false,true><<<blocks,columns*n,0,stream>>>(none,values,lu,pivots,info,a,normal,frame); break;
+    case QA16_FIT_SLP:
+        if(!fm) return cudaErrorInvalidValue;
+        fit<true,false,false,columns,false,true><<<blocks,columns*n,0,stream>>>(none,values,lu,pivots,info,a,normal,frame,fm); break;
+    default: return cudaErrorInvalidValue;
+    }
+    return cudaGetLastError();
+}
+
 extern "C" cudaError_t qa16_cuda_factor_qr8_r32(int count,const float *grad,float *qr,int *info,cudaStream_t stream)
 {
     if(!count) return cudaSuccess;
@@ -496,17 +525,17 @@ extern "C" cudaError_t qa16_cuda_fit_qr8_r32(int count,int kind,const float *qr,
         return cudaErrorInvalidValue;
     switch(kind) {
     case QA16_FIT_SCALAR:
-        fit<false,false,false,1,true,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a);
+        fit<false,false,false,1,true,false,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a);
         break;
     case QA16_FIT_VECTOR:
-        fit<false,false,true,1,true,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a);
+        fit<false,false,true,1,true,false,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a);
         break;
     case QA16_FIT_NORMAL:
-        fit<false,true,false,1,true,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a,normal,frame);
+        fit<false,true,false,1,true,false,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a,normal,frame);
         break;
     case QA16_FIT_SLP:
         if(!fm) return cudaErrorInvalidValue;
-        fit<true,false,false,1,true,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a,normal,frame,fm);
+        fit<true,false,false,1,true,false,float><<<count,n,0,stream>>>(nullptr,sigma,qr,nullptr,info,a,normal,frame,fm);
         break;
     default: return cudaErrorInvalidValue;
     }

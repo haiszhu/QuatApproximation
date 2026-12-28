@@ -14,8 +14,8 @@ extern "C" {
  * calls are native FP32, as the CUDA ones are: the same arguments with one
  * float per value, so drop the leading 2 of every shape and read 8 as 4.
  * FP32 at 136 nodes is experimental: the fit amplifies its rounding. Every
- * call returns 0, 1 for an invalid argument, or 2 when the device cannot
- * compile the kernels. */
+ * call returns 0, 1 for an invalid argument, 2 when the device cannot
+ * compile the kernels, or 3 for orders 8 and 4, which are not written yet. */
 
 /* The compiled kernels, bound to one device. Blocking. */
 typedef struct qa16_metal_kernels qa16_metal_kernels;

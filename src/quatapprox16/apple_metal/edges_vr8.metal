@@ -1,104 +1,7 @@
-// ---- The edges seen from a target. ----
+// Order 8 on Metal: step 7, the edge integrals of the fit. edge_weights and weights take steps 5 and 6 as well, for the
+// merged kernels in rrq8_close.metal.
 
-// The principal root.
-inline float2 csqrt(float2 a)
-{
-    const float r = length(a), t = sqrt(0.5f * (r + abs(a.x)));
-    if (t == 0) return 0;
-    const float q = 0.5f * a.y / t;
-    return a.x >= 0 ? float2(t, q) : float2(abs(q), a.y < 0 ? -t : t);
-}
-// The argument of a, as quarter turns and the rest: a sum of these has the
-// error of its small parts only.
-inline float whole_angle(float2 a, float sign, thread int &quarters)
-{
-    int n = 0;
-    if (abs(a.y) > abs(a.x)) { n = a.y > 0 ? 1 : -1; a = a.y > 0 ? float2(a.y, -a.x) : float2(-a.y, a.x); }
-    else if (a.x < 0) { n = a.y < 0 ? -2 : 2; a = -a; }
-    quarters += sign < 0 ? -n : n;
-    return sign * atan(a.y / a.x);
-}
-inline float2 upper(float2 z) { return float2(z.x, max(abs(z.y), 1e-12f)); }
-
-// The parameter t0 of an edge next to the target.
-inline float nearest(device const Patch &p, int e, Point x)
-{
-    device const float (*a)[3] = p.edge[e];
-    const float3 c0 = load(a[0]) - x.hi;
-    float t0 = 0;
-    for (int it = 0; it < 3; ++it) {
-        float3 v = load(a[7]), d = 0;
-        for (int i = 6; i >= 0; --i) { d = d * t0 + v; v = v * t0 + (i ? load(a[i]) : c0); }
-        t0 = clamp(t0 - dot(v, d) / dot(d, d), -1.5f, 1.5f);
-    }
-    return t0;
-}
-// An edge minus the target in powers of t - t0. The constant is as small as the
-// distance and its rounding errors are too, so that a root t0 + z, |z| about the
-// distance, has all its digits.
-inline void recenter(device const Patch &p, int e, Point x, float t0, thread float3 *c)
-{
-#pragma METAL fp contract(off)
-    device const float (*a)[3] = p.edge[e], (*a_lo)[3] = p.edge_lo[e];
-    for (int i = 0; i < 8; ++i) c[i] = load(a[i]);
-    float3 v = c[7], error = load(a_lo[7]);
-    for (int i = 6; i >= 0; --i) {
-        const float3 q = v * t0, w = q + c[i], b = w - q;
-        error = error * t0 + ((fma(v, float3(t0), -q) + ((q - (w - b)) + (c[i] - b))) + load(a_lo[i]));
-        v = w;
-    }
-    for (int k = 0; k < 7; ++k)
-        for (int i = 6; i >= k; --i) c[i] = fma(float3(t0), c[i + 1], c[i]);
-    c[0] = difference(v, error, x.hi, x.lo).hi;
-}
-
-// Value and derivative at z of the polynomial of degree 7.
-inline void horner(thread const float3 *c, float2 z, thread float3 &pr, thread float3 &pi, thread float3 &dr,
-                   thread float3 &di)
-{
-    pr = c[7];
-    pi = dr = di = 0;
-    for (int i = 6; i >= 0; --i) {
-        const float3 s = dr * z.x - di * z.y + pr, v = pr * z.x - pi * z.y + c[i];
-        di = dr * z.y + di * z.x + pi;
-        dr = s;
-        pi = pr * z.y + pi * z.x;
-        pr = v;
-    }
-}
-
-// The root z of R^2 with Im z > 0. A step solves the linear part of the edge
-// exactly,
-//   dz = -F/(G+S),  S^2 = G^2 - A F,  F = r.r,  G = r.r',  A = r'.r',
-// so its error is the curvature times dz^2 however close the two conjugate
-// roots are. False if the last step is not small. Then z is the first step's,
-// the root of the edge's tangent, which tells whether the edge is close.
-inline bool distance_root(thread const float3 *c, thread float2 &z)
-{
-    float2 step = 0, first = 0;
-    z = 0;
-    for (int it = 0; it < 5; ++it) {
-        float3 pr, pi, dr, di;
-        horner(c, z, pr, pi, dr, di);
-        const float2 f(dot(pr, pr) - dot(pi, pi), 2 * dot(pr, pi)), g(dot(pr, dr) - dot(pi, di), dot(pr, di) + dot(pi, dr)),
-            a(dot(dr, dr) - dot(di, di), 2 * dot(dr, di));
-        float2 s = csqrt(cmul(g, g) - cmul(a, f));
-        if (s.y < 0) s = -s;
-        step = -cdiv(f, g + s);
-        z = upper(z + step);
-        if (it == 0) first = z;
-    }
-    const bool found = length(step) <= 1e-3f * z.y + 1e-6f;
-    if (!found) z = first;
-    return found;
-}
-
-// Weights at the nodes of one edge for a target, r = y - x and r2 = R^2: w1 of
-// 1/R, with LINE line of r/R^3, and the edge's part of the solid angle. A root
-// outside the ellipse leaves the plain Gauss rule. One inside takes the
-// singularity swap 1/R = g/|t-z|, for whose factor 1/|t-z| the rule lambda is
-// exact with degree 7.
-constant bool LINE = LAYER == DLPN && EQUATION != STOKES;
+#if !SEPARATE
 struct Edge {
     float w1[8];
     float3 line[8];
@@ -107,174 +10,21 @@ struct Edge {
     int quarters;                                   // to subtract from omega, times pi/2
     bool failed;                                    // the edge needs a root that was not found
 };
-
-// The angle: with the target's gauge along e3 the edge is gamma = X+iY at
-// height Z, and adds
-//   -int Im(gamma'/gamma) (1+Z/R) dt.
-// The first part is the change of arg gamma, exact from the ends. The second
-// has the poles w and conj(w) of the projected root gamma(w) = 0. With H =
-// R^2/|t-z|^2, G = Z/sqrt(H) and c = G(w) it gives
-//   -sum lambda (G Im(gamma'/gamma) - Im(c/(t-w))) - Im(c J),
-//   J = int dt/((t-w)|t-z|),
-// where c J is the change of log((P+c|t-z|)/(t-w)), P = (w-a)(t-a)+b^2 and
-// z = a+ib. t and the roots here are less t0.
-//
-// Next to w both terms of a node are large. With gamma = (t-w) Q they are
-//   G Im(Q'/Q) + Im((G-G(w))/(t-w)),
-// and the divided differences of the polynomials Z and H have no difference of
-// close numbers. Nor has H itself, the quotient of R^2 by (t-z)(t-conj(z)).
-inline bool swapped_angle(thread const float3 *c, float2 z, float t0, thread const float *t, float2 first, float2 last,
-                          thread const float *lambda, thread const float *h, thread const float *slope,
-                          thread const float3 *r, thread float &omega, thread int &quarters)
-{
-    const float a = z.x, b = z.y;
-    const float2 along = last - first;
-    float2 w(a, first.y * along.x - first.x * along.y > 0 ? -b : b), step = 0;
-    float3 pr, pi, dr, di;
-    // On the side of the chord on which the target lies, w starts at z or conj(z).
-    for (int it = 0; it < 5; ++it) {
-        horner(c, w, pr, pi, dr, di);
-        step = -cdiv(float2(pr.x - pi.y, pi.x + pr.y), float2(dr.x - di.y, di.x + dr.y));
-        w += step;
-    }
-    // Right above a straight edge both sides give the same angle.
-    if (abs(w.y) < 1e-12f) w.y = w.y < 0 ? -1e-12f : 1e-12f;
-
-    float quotient[15];
-    float2 hw = 0, zw = c[7].z;
-    quotient[13] = quotient[14] = 0;
-    for (int k = 12; k >= 0; --k) {
-        float f = 0;
-        for (int i = max(k - 5, 0); i <= min(k + 2, 7); ++i) f += dot(c[i], c[k + 2 - i]);
-        quotient[k] = f + 2 * a * quotient[k + 1] - (a * a + b * b) * quotient[k + 2];
-        hw = cmul(hw, w) + float2(quotient[k], 0);
-    }
-    for (int k = 6; k >= 0; --k) zw = cmul(zw, w) + float2(c[k].z, 0);
-    const float2 root = csqrt(hw), cz = cdiv(zw, root);
-
-    float sum = 0;
-    for (int i = 0; i < 8; ++i) {
-        const float2 delta(t[i] - w.x, -w.y);
-        const float s = sqrt(h[i]), g = r[i].z / s, d2 = dot(delta, delta);
-        if (d2 > 0.1f) {
-            sum -= lambda[i] * (slope[i] * g - cmul(cz, conj(delta)).y / d2);
-            continue;
-        }
-        float2 q = 0, value = 0, dq = 0, dz = 0, p = c[7].z, dh = 0, v = quotient[12];
-        for (int k = 6; k >= 0; --k) {
-            q = cmul(q, w) + c[k + 1].xy;
-            dq = dq * t[i] + value;
-            value = value * t[i] + q;
-            dz = dz * t[i] + p;
-            p = cmul(p, w) + float2(c[k].z, 0);
-        }
-        for (int k = 11; k >= 0; --k) {
-            dh = dh * t[i] + v;
-            v = cmul(v, w) + float2(quotient[k], 0);
-        }
-        dz = (dz - cdiv(cmul(zw, dh), cmul(root, root + float2(s, 0)))) / s;
-        sum -= lambda[i] * (g * cdiv(dq, value).y + dz.y);
-    }
-
-    const float s = cz.x < 0 ? -1 : 1;
-    const float2 d(w.x - a, w.y);
-    const float u1 = (1 + t0) + a, u2 = (1 - t0) - a, r1 = length(float2(u1, b)), r2 = length(float2(u2, b));
-    const float2 p1 = -u1 * d + float2(b * b, 0) + (s * r1) * cz, p2 = u2 * d + float2(b * b, 0) + (s * r2) * cz;
-    float2 turn = cmul(cmul(p1, conj(p2)), cmul(float2((t0 - 1) + w.x, w.y), float2((t0 + 1) + w.x, -w.y)));
-    float theta = whole_angle(turn, s, quarters);
-    turn = cmul(last, conj(first));
-    theta += whole_angle(turn, 1, quarters);
-    if (turn.x < 0 && (turn.y < 0) != (w.y < 0)) quarters += w.y < 0 ? -4 : 4;
-    // The angle jumps by 4 pi right under an edge, where the face beyond a right
-    // angle has its targets. They take the outer side whatever the rounding.
-    if (turn.x < 0 && s > 0 && w.y > 0 && w.y < 1e-5f * b) quarters -= 8;
-    omega += sum - theta;
-    return length(step) <= 1e-3f * abs(w.y) + 1e-6f;
-}
-
 inline Edge edge_weights(device const Patch &p, constant Tables &t, int e, Point x)
 {
-    float3 c[8];
-    const float t0 = nearest(p, e, x);
-    recenter(p, e, x, t0, c);
     Edge out;
-    float3 r[8];
-    float r2[8], slope[8];
-    for (int i = 0; i < 8; ++i) {
-        r[i] = (load(p.y[8 * e + i]) - x.hi) + (load(p.y_lo[8 * e + i]) - x.lo);
-        r2[i] = dot(r[i], r[i]);
-        device const float *d = p.dy[8 * e + i];
-        slope[i] = d[1] * r[i].x - d[0] * r[i].y;
-    }
-    out.omega = 0;
-    out.quarters = 0;
-    float2 z;
-    const bool found = distance_root(c, z);
-    const float a = z.x, b = z.y, whole = t0 + a;
-    const bool outside = whole * whole * t.ellipse[0] + b * b * t.ellipse[1] >= 1, swap = found && !outside;
-    out.failed = !found && !outside;
-    out.root = swap ? float3(t0, z) : 0;
-    if (!swap) {
-        for (int i = 0; i < 8; ++i) {
-            // (1+Z/R)/|gamma|^2, for Z < 0 without the difference.
-            const float height = r[i].z, distance = sqrt(r2[i]), w = t.w[i] / distance;
-            out.w1[i] = w;
-            out.omega -= slope[i] * w * (height < 0 ? 1 / (distance - height)
-                                                    : (distance + height) / dot(r[i].xy, r[i].xy));
-            if (LINE) out.line[i] = (w / r2[i]) * r[i];
-        }
-        return out;
-    }
-
-    // The moments of P_k(t)/|t-z|. That d/dt (P_(k+1)-P_(k-1)) |t-z| integrates to
-    // zero gives them upward in k.
-    const float u1 = (1 + t0) + a, u2 = (1 - t0) - a, b2 = b * b, r1 = sqrt(u1 * u1 + b2), rr = sqrt(u2 * u2 + b2);
-    const float s1 = r1 + abs(u1), s2 = rr + abs(u2), size = whole * whole + b2;
-    float m[8], lambda[8], h[8], q[8], tau[8];
-    m[0] = log(u1 < 0 ? s2 / s1 : u2 < 0 ? s1 / s2 : s1 * s2 / b2);
-    m[1] = -4 * whole / (r1 + rr) + whole * m[0];
-    m[2] = 0.75f * (rr + r1 + 3 * whole * m[1] - (size + 2.f / 3) * m[0]);
-    for (int k = 1; k < 6; ++k) {
-        const float middle = (k + 1) * (k + 2) / (2 * k + 3.f) + k * (k - 1) / (2 * k - 1.f) + (2 * k + 1) * size;
-        const float old = k > 1 ? (k - 1) * (k - 1) / (2 * k - 1.f) * m[k - 2] : 0;
-        m[k + 2] = (2 * k + 3.f) / ((k + 2) * (k + 2)) *
-                   (whole * ((2 * k + 3) * m[k + 1] + (2 * k - 1) * m[k - 1]) - middle * m[k] - old);
-    }
-    for (int i = 0; i < 8; ++i) {
-        lambda[i] = 0;
-        for (int k = 0; k < 8; ++k) lambda[i] += t.leg[i][k] * m[k];
-        tau[i] = (t.t[i] - t0) + t.t_lo[i];
-        q[i] = (tau[i] - a) * (tau[i] - a) + b2;
-        h[i] = r2[i] / q[i];
-        out.w1[i] = lambda[i] / sqrt(h[i]);
-        slope[i] /= dot(r[i].xy, r[i].xy);
-    }
-    const int from = (e + 2) % 3;
-    const float3 first = (load(p.corner[from]) - x.hi) + (load(p.corner_lo[from]) - x.lo),
-                 last = (load(p.corner[e]) - x.hi) + (load(p.corner_lo[e]) - x.lo);
-    out.failed = !swapped_angle(c, z, t0, tau, first.xy, last.xy, lambda, h, slope, r, out.omega, out.quarters);
-    if (!LINE) return out;
-
-    // r/R^3: the nodal term and the remainder Im(k3 l_i(z) r(z)/H(z)^(3/2))/Im z,
-    //   k3 = int (t-conj(z))/|t-z|^3 dt - sum lambda (t-conj(z))/|t-z|^2,
-    // H = R^2/|t-z|^2 and l_i the Lagrange functions. The powers give r(z), as
-    // small as the distance, to all digits.
-    float2 k3(-4 * whole / ((r1 + rr) * r1 * rr),
-              u1 < 0 || u2 < 0 ? -4 * whole / (r1 * rr * (u2 * r1 - u1 * rr)) : (u2 * r1 + u1 * rr) / (r1 * rr * b2));
-    float2 l[8], one = 0, hz = 0;
-    float3 rz, iz, dr, di;
-    horner(c, z, rz, iz, dr, di);
-    for (int i = 0; i < 8; ++i) {
-        k3 -= (lambda[i] / q[i]) * float2(tau[i] - a, 1);
-        l[i] = (t.lambda[i] / q[i]) * float2(a - tau[i], -b);
-        one += l[i];
-        hz += h[i] * l[i];
-    }
-    k3.y *= b;
-    hz = cdiv(hz, one);
-    const float2 f = cdiv(k3, cmul(one, cmul(hz, csqrt(hz)))) / b;
-    const float3 fr = f.x * rz - f.y * iz, fi = f.x * iz + f.y * rz;
-    for (int i = 0; i < 8; ++i) out.line[i] = (out.w1[i] / r2[i]) * r[i] + l[i].x * fi + l[i].y * fr;
+    float3 c[8], r[8];
+    float r2[8], lambda[8], tau[8], q[8], h[8];
+    const Root root = edge_root(p, t, e, x, c);
+    edge_nodes(p, e, x, r, r2);
+    out.root = root.level == 4 ? float3(root.t0, root.z) : 0;
+    out.failed = root.failed;
+    if (root.level == 4) {
+        swap_moments(t, root.t0, root.z, r2, lambda, tau, q, h);
+        for (int i = 0; i < 8; ++i) out.w1[i] = lambda[i] / sqrt(h[i]);
+        if (LINE) swap_line(t, root.t0, root.z, c, r, r2, lambda, tau, q, h, out.w1, out.line);
+    } else uniform_weights(t, r, r2, out.w1, out.line);
+    out.failed |= !edge_angle(p, t, e, x, root.level, root.t0, root.z, c, r, r2, lambda, tau, h, out.omega, out.quarters);
     return out;
 }
 
@@ -300,6 +50,7 @@ inline float weights(device const Patch &p, constant Tables &tables, Point x, bo
     }
     return omega - quarters * M_PI_2_F;
 }
+#endif
 
 // The integrals of the harmonics of degree 1 to L, see edge_tables, from the sums
 // u of the moments and the solid angle integral[0]. x has the harmonics of degree
@@ -342,3 +93,235 @@ template <>
 struct Degree<0> {
     static inline void integrals(thread const float *, float3, thread float *) {}
 };
+
+#if EQUATION != 2
+// A target's integrals, in the patch's frame: the integrals of the harmonics and the weights of 1/R, contracted with the
+// coefficients of the fits. mode(C,K) has those of the 36 modes, four in each V, or that of one density, with V a float and C = 1.
+template <class V, int C>
+inline void edge_translate(device const float4 *moments, device const V *coefficients, float3 x, float omega,
+                           thread const float *w1, thread const float3 *line, thread V (*mode)[C])
+{
+    // A sum is kept in a register, then stored: the arrays of a thread are in memory.
+    float moment[NM], integral[NB];
+    device const float4 *z = moments;
+    for (int k = 0; k < NM / 4; ++k) {
+        float4 v = 0;
+        for (int i = 0; i < NE; ++i) v += w1[i] * z[NM / 4 * i + k];
+        for (int j = 0; j < 4; ++j) moment[4 * k + j] = v[j];
+    }
+    integral[0] = omega;
+    Degree<DEG>::integrals(moment, x * float3(1, -0.5f, -0.5f), integral);
+
+    device const V *c = coefficients, *edge = c + K * C * NB, *l = edge + K * C * NE;
+    for (int k = 0; k < K; ++k)
+        for (int j = 0; j < C; ++j) {
+            const int at = C * k + j;
+            V v = 0;
+            for (int i = 0; i < NB; ++i) v += integral[i] * c[K * C * i + at];
+            for (int i = 0; i < NE; ++i) v += w1[i] * edge[K * C * i + at];
+            mode[k][j] = v;
+        }
+    if (LAYER == DLPN)
+        for (int j = 0; j < C; ++j) {
+            V v0 = 0, v1 = 0, v2 = 0;
+            for (int i = 0; i < NE; ++i) {
+                const float3 v = line[i % (LINE ? NE : 1)];
+                device const V *h = l + 4 * C * i + j;
+                const V h0 = h[0], h1 = h[C], h2 = h[2 * C], h3 = h[3 * C];
+                v0 += v.y * h2 - v.z * h1 + v.x * h3;
+                v1 += v.z * h0 - v.x * h2 + v.y * h3;
+                v2 += v.x * h1 - v.y * h0 + v.z * h3;
+            }
+            mode[0][j] += v0;
+            mode[1 % K][j] += v1;
+            mode[2 % K][j] += v2;
+        }
+}
+
+#if SEPARATE
+// Step 7: values(1,K,m) of the density for Laplace, values(36,K,m) of the modes for Helmholtz.
+kernel void translate_edge_integrand8(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
+                                      device const packed_float3 *x_lo [[buffer(2)]], device const int2 *pairs [[buffer(3)]],
+                                      device const int *group [[buffer(4)]], constant Tables &tables [[buffer(5)]],
+                                      device const float *fits [[buffer(6)]], device const float *w1 [[buffer(7)]],
+                                      device const packed_float3 *line [[buffer(8)]], device const float *angle [[buffer(9)]],
+                                      device Column *values [[buffer(12)]], uint id [[thread_position_in_grid]])
+{
+    if (group[id] < 3) return;
+    const int patch = pairs[id].x;
+    float w[NE];
+    float3 l[LINE ? NE : 1];
+    for (int i = 0; i < NE; ++i) w[i] = w1[NE * id + i];
+    if (LINE) for (int i = 0; i < NE; ++i) l[i % (LINE ? NE : 1)] = line[NE * id + i];
+    Column mode[K][COLUMNS];
+    device const float *fit = fits + FIT * patch;
+    edge_translate((device const float4 *)fit, (device const Column *)(fit + MOMENTS), to_local(patches[patch], x[id], x_lo[id]).hi,
+                   angle[id], w, l, mode);
+    for (int k = 0; k < K; ++k)
+        for (int j = 0; j < COLUMNS; ++j) values[COLUMNS * (K * id + k) + j] = mode[k][j];
+}
+#endif
+#else
+// A complex vector.
+struct Complex3 {
+    float3 re, im;
+};
+inline float2 cdot(Complex3 a, Complex3 b)
+{
+    return float2(dot(a.re, b.re) - dot(a.im, b.im), dot(a.re, b.im) + dot(a.im, b.re));
+}
+inline float2 cdot(float3 a, Complex3 b) { return float2(dot(a, b.re), dot(a, b.im)); }
+inline Complex3 ccross(Complex3 a, Complex3 b)
+{
+    return {cross(a.re, b.re) - cross(a.im, b.im), cross(a.re, b.im) + cross(a.im, b.re)};
+}
+inline Complex3 cmul(float2 a, Complex3 b) { return {a.x * b.re - a.y * b.im, a.x * b.im + a.y * b.re}; }
+inline Complex3 cadd(Complex3 a, Complex3 b) { return {a.re + b.re, a.im + b.im}; }
+// Im(a b).
+inline float3 imag_of(float2 a, Complex3 b) { return a.x * b.im + a.y * b.re; }
+
+// The integral over an edge. r, d = y', f and the scalars tau = y'.(N x v) and
+// s = N.v: the part over R^3 with one r, with two and, over R^5, with three.
+template <class G>
+inline float3 edge_integral(device const Patch &p, constant Tables &tables, int e, Point x, float3 a,
+                            device const float *w1, float3 root, G lines)
+{
+    float3 sum = 0;
+    float3 r[8];
+    float r2[8];
+    const G value = lines + 16 * e, power = lines + 2 * NE + 16 * e;
+    for (int i = 0; i < 8; ++i) {
+        r[i] = (load(p.y[8 * e + i]) - x.hi) + (load(p.y_lo[8 * e + i]) - x.lo);
+        r2[i] = dot(r[i], r[i]);
+        const float3 d = load(p.dy[8 * e + i]), f = value[2 * i].xyz;
+        const float w = w1[i] / r2[i], tau = value[2 * i].w, s = value[2 * i + 1].x;
+        if (LAYER == DLP) { sum += (w * dot(r[i], f)) * cross(d, r[i]); continue; }
+        const float ra = dot(r[i], a);
+        const float3 g = -ra * (tau * r[i] + s * cross(d, r[i]));
+        if (LAYER == SLPN) { sum += w * g; continue; }
+        const float3 q = cross(d, f), u = cross(r[i], d);
+        sum += w * (ra * q + dot(a, q) * r[i] - dot(a, u) * f - dot(a, f) * u + 2 * g -
+                    (6 * ra * dot(r[i], q) / r2[i]) * r[i]);
+    }
+    if (root.z == 0) return sum;
+    // A target on an edge's extension has b = 0, and rho below no digit. There b
+    // is at least 3e-4 of the distance to the end, which leaves the integrals'
+    // first seven digits.
+    const float t0 = root.x, a0 = root.y, b = max(root.z, 3e-4f * (abs(t0 + a0) - 1));
+
+    // The remainders of the swap at z = a0 + i b: of g/|t-z|^3
+    //   Im(K3 g(z))/b,  K3 = int (t-conj(z))/|t-z|^3 dt - sum lambda (t-conj(z))/|t-z|^2,
+    // and of g/|t-z|^5, with K5 from the next even power,
+    //   Im((K5 + Re K3/(2 b^2)) g(z) - i K3 g'(z)/(2 b))/b.
+    // r(z) is as small as b. rho = r/b, H = R^2/|t-z|^2 with H(z) = -i rho.r'
+    // and b H'(z) = -i (r'.r' + b rho.r'' - H)/2 keep all numbers in range.
+    const float whole = t0 + a0, b2 = b * b, u1 = (1 + t0) + a0, u2 = (1 - t0) - a0, r1 = sqrt(u1 * u1 + b2),
+                rr = sqrt(u2 * u2 + b2);
+    const float i3 = u1 < 0 || u2 < 0 ? -4 * whole / (r1 * rr * (u2 * r1 - u1 * rr)) : (u2 * r1 + u1 * rr) / (r1 * rr * b2);
+    float2 k3(-4 * whole / ((r1 + rr) * r1 * rr), i3), k5 = 0;
+    if (LAYER == DLPN)
+        k5 = float2(k3.x * b2 * (rr * rr + rr * r1 + r1 * r1) / (3 * r1 * r1 * rr * rr),
+                    i3 * (0.5f * (b2 / (r1 * r1) + b2 / (rr * rr)) + (i3 * b2) * (i3 * b2) / 6));
+    for (int i = 0; i < 8; ++i) {
+        const float tau = (tables.t[i] - t0) + tables.t_lo[i] - a0, q = tau * tau + b2, w = w1[i] * sqrt(r2[i] / q) / q;
+        k3 -= w * float2(tau, 1);
+        k5 -= (w * (b2 / q)) * float2(tau, 1);
+    }
+    k3.y *= b;
+    k5.y *= b;
+
+    float3 c[8];
+    recenter(p, e, x, t0, c);
+    const float2 z(a0, b), at(whole, b);
+    Complex3 rho, d;
+    horner(c, z, rho.re, rho.im, d.re, d.im);
+    rho.re /= b;
+    rho.im /= b;
+    float4 vr = power[14], vi = 0, gr = 0, gi = 0;
+    float2 s(power[15].x, 0);
+    for (int i = 6; i >= 0; --i) {
+        if (LAYER == DLPN) {
+            const float4 g = gr * at.x - gi * at.y + vr;
+            gi = gr * at.y + gi * at.x + vi;
+            gr = g;
+        }
+        const float4 v = vr * at.x - vi * at.y + power[2 * i];
+        vi = vr * at.y + vi * at.x;
+        vr = v;
+        s = cmul(s, at) + float2(power[2 * i + 1].x, 0);
+    }
+    const Complex3 f = {vr.xyz, vi.xyz};
+    const float2 tau(vr.w, vi.w), hd = cdot(rho, d), h(hd.y, -hd.x), over = cdiv(float2(1, 0), h),
+        h3 = cmul(over, csqrt(over)), k = cmul(k3, h3);
+    if (LAYER == DLP) return sum + b * imag_of(cmul(k, cdot(rho, f)), ccross(d, rho));
+    const float2 ra = cdot(a, rho);
+    const Complex3 g = cadd(cmul(tau, rho), cmul(s, ccross(d, rho)));
+    sum -= (LAYER == DLPN ? 2 : 1) * b * imag_of(cmul(k, ra), g);
+    if (LAYER == SLPN) return sum;
+
+    const Complex3 q = ccross(d, f), u = ccross(rho, d);
+    sum += imag_of(cmul(k, ra), q) + imag_of(cmul(k, cdot(a, q)), rho) - imag_of(cmul(k, cdot(a, u)), f) -
+           imag_of(cmul(k, cdot(a, f)), u);
+    // M = -6 (r.a) (r.q) r over b^3 and M' over b^2.
+    Complex3 bend = {42 * c[7], 0};
+    for (int i = 6; i >= 2; --i) {
+        const float3 v = bend.re * z.x - bend.im * z.y + float(i * (i - 1)) * c[i];
+        bend.im = bend.re * z.y + bend.im * z.x;
+        bend.re = v;
+    }
+    const Complex3 df = {gr.xyz, gi.xyz}, dq = cadd(ccross(bend, f), ccross(d, df));
+    const float2 rq = cdot(rho, q), raq = cmul(ra, rq), h5 = cmul(h3, over);
+    const float2 dh = 0.5f * cmul(float2(0, -1), cdot(d, d) + b * cdot(rho, bend) - h);
+    const Complex3 m = cmul(-6 * h5, cmul(raq, rho));
+    Complex3 dm = cadd(cmul(cmul(cdot(a, d), rq) + b * cmul(ra, cdot(rho, dq)), rho), cmul(raq, d));
+    dm = cadd(cmul(-6 * h5, dm), cmul(-2.5f * cmul(over, dh), m));
+    return sum + imag_of(k5 + float2(0.5f * k3.x, 0), m) + imag_of(0.5f * float2(k3.y, -k3.x), dm);
+}
+
+// A target's sum in the patch's frame, from what fit_density leaves in g.
+template <class G>
+inline Sum pair_sum(device const Patch &p, constant Tables &tables, G g, Point t, float3 a, device const float *w1,
+                    float omega, device const float *roots)
+{
+    float moment[NM], integral[NB];
+    for (int k = 0; k < NM / 4; ++k) {
+        float4 v = 0;
+        for (int i = 0; i < NE; ++i) v += w1[i] * g[MOMENT + NM / 4 * i + k];
+        for (int j = 0; j < 4; ++j) moment[4 * k + j] = v[j];
+    }
+    integral[0] = omega;
+    Degree<DEG>::integrals(moment, t.hi * float3(1, -0.5f, -0.5f), integral);
+    float4 sum[3] = {0, 0, 0};
+    for (int k = 0; k < NB + NE; ++k) {
+        const float v = k < NB ? integral[k % NB] : w1[k - NB];
+        for (int i = 0; i < 3; ++i) sum[i] += v * g[COEFFICIENT + 3 * k + i];
+    }
+    const float times = LAYER == DLPN ? 2 * dot(a, t.hi) : LAYER == SLPN ? dot(a, t.hi) : 1;
+    Sum u = {a.x * sum[0].xyz + a.y * sum[1].xyz + a.z * sum[2].xyz - times * float3(sum[0].w, sum[1].w, sum[2].w), 0};
+    if (LAYER != SLP)
+        for (int e = 0; e < 3; ++e)
+            u.re += edge_integral(p, tables, e, t, a, w1 + 8 * e,
+                                  float3(roots[3 * e], roots[3 * e + 1], roots[3 * e + 2]), g + LINES);
+    u.re *= PI4 * (LAYER == SLP ? -0.5f : DOUBLE ? p.orientation : 1);
+    return u;
+}
+
+#if SEPARATE
+// Step 7: values(3,m) in the patch's frame.
+kernel void translate_edge_integrand8(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
+                                      device const packed_float3 *x_lo [[buffer(2)]], device const int2 *pairs [[buffer(3)]],
+                                      device const int *group [[buffer(4)]], constant Tables &tables [[buffer(5)]],
+                                      device const float4 *fits [[buffer(6)]], device const float *w1 [[buffer(7)]],
+                                      device const float *angle [[buffer(9)]], device const float *roots [[buffer(10)]],
+                                      device const packed_float3 *normal [[buffer(11)]],
+                                      device packed_float3 *values [[buffer(12)]], uint id [[thread_position_in_grid]])
+{
+    if (group[id] < 3) return;
+    const int patch = pairs[id].x;
+    device const Patch &p = patches[patch];
+    const Point t = to_local(p, x[id], x_lo[id]);
+    values[id] = pair_sum(p, tables, fits + FIT * patch, t, TRACTION ? to_axes(p, normal[id]) : t.hi, w1 + NE * id, angle[id],
+                          roots + 9 * id).re;
+}
+#endif
+#endif

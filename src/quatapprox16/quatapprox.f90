@@ -19,7 +19,7 @@
 ! orders/. Order 8 is vector code in C throughout (portable/fit_vr8.c, edges_vr8.c).
 module quatapprox
   use, intrinsic :: iso_fortran_env, only: real64, int32, int64
-  use, intrinsic :: iso_c_binding, only: c_bool
+  use, intrinsic :: iso_c_binding, only: c_bool, c_f_pointer, c_loc, c_ptr, c_null_ptr
   use, intrinsic :: ieee_arithmetic, only: ieee_fma
   use qa16_kernels_mod
   use qa4_kernels_mod
@@ -37,13 +37,34 @@ module quatapprox
        qa_lap3dslp_edge_integrand_r64 => qa16_lap3dslp_edge_integrand_r64, &
        qa_lap3ddlpn_edge_integrand_r64 => qa16_lap3ddlpn_edge_integrand_r64
   use qa8_lap3d_mod, qa_lap3ddlp_fit_order_r64 => qa8_lap3ddlp_fit_order_r64
+  use qa8_gpu_mod
   use qa8_sto3d_mod, qa_sto3d_fit => qa8_sto3d_fit, qa_sto3d_fit_map => qa8_sto3d_fit_map, &
-       qa_sto3d_build_fit_map_r64 => qa8_sto3d_build_fit_map_r64, &
-       qa_sto3d_translate_edge_integrand_r64 => qa8_sto3d_translate_edge_integrand_r64
+       qa_sto3d_build_fit_map_r64 => qa8_sto3d_build_fit_map_r64
   use qa4_gemm_mod
   use qa4_lap3d_mod, only: order4_tables, qa_lap3d_fit_nodes => qa4_lap3d_fit_nodes
   implicit none
   private
+  ! Steps 4 and 7 for every order and operator. Matrix assembly fits a unit density for each node.
+  public :: qa_build_fit_r64, qa_build_fit_map_r64, qa_translate_edge_integrand_r64, qa_edge_translate_r64
+  type, public :: qa_tables                                  ! the tables of one order, and its sizes for each ikernel
+    integer :: nv=0,nr=0,ng=0,ncorr=0                        ! patch nodes, edge samples, weights and corrections of an edge
+    integer :: nd(13)=0,nf(13)=0,nc(13)=0                    ! reals of a density, most densities to fit, results at a target
+    integer :: nfit(13)=0,nmap(13)=0                         ! reals of a patch's fit, for the apply and for the matrix
+    integer :: ngpu(13)=0                                    ! and in FP32 on Metal, 0 where there is no code
+    type(c_ptr) :: gpu=c_null_ptr                            ! the GPU's tables
+    integer :: nbd=0,nroot=0,swap=0                          ! edge nodes of the fits, 3*nroot, and where tgl starts in the samples
+    real(real64), pointer, contiguous :: tgl(:)=>null(),wgl(:)=>null()
+    ! Order 16: the reference triangle's nodes and what the iterative fit needs of them.
+    real(real64), pointer, contiguous :: refxy(:,:)=>null(),poly2(:,:)=>null(),zref_inv(:,:)=>null()
+    real(real64), pointer, contiguous :: dxi(:,:)=>null(),deta(:,:)=>null()
+    real(real64), pointer, contiguous :: fit_order(:,:,:)=>null()                                ! order 8
+    real(real64), pointer, contiguous :: edge_p(:,:)=>null(),du(:,:)=>null(),dv(:,:)=>null()     ! order 4
+    ! Orders 16 and 8, for the matrix: the Koornwinder modes at the nodes, back from the nodes, the even modes first, and the
+    ! halves of that for the pairs of nodes that a reflection swaps.
+    real(real64), pointer, contiguous :: koorn_v(:,:)=>null(),koorn_u(:,:)=>null()
+    real(real64), pointer, contiguous :: koorn_u_even(:,:)=>null(),koorn_u_odd(:,:)=>null()
+    integer, pointer, contiguous :: koorn_order(:)=>null(),koorn_pair_a(:)=>null(),koorn_pair_b(:)=>null()
+  end type
   ! The patch and the fit.
   public :: qa_build_closepanel_precomp_r64, qa_solid_harmonics_r64
   public :: qa_lap3ddlp_build_matrix_r64, qa_lap3ddlp_fit_r64, qa_lap3d_fit_density_r64
@@ -57,8 +78,11 @@ module quatapprox
   public :: qa_lap3ddlp_translate_edge_integrand_r64, qa_lap3dslp_translate_edge_integrand_r64
   public :: qa_lap3dslpn_translate_edge_integrand_r64, qa_lap3ddlpn_translate_edge_integrand_r64
   public :: qa_lap3ddlpnn_translate_edge_integrand_r64, qa_sto3d_translate_edge_integrand_r64
-  public :: qa_lap3ddlp_edge_integration_r64, qa_lap3dslp_edge_integration_r64, qa_lap3dslpn_edge_integration_r64
-  public :: qa_lap3ddlpn_edge_integration_r64, qa_lap3ddlpnn_edge_integration_r64, qa_sto3d_edge_integration_r64
+  ! The same at order 4, for nc densities at once. A caller names the order on its use line:
+  !   use quatapprox, only: qa_lap3ddlp_translate_edge_integrand_r64 => qa4_lap3ddlp_translate_edge_integrand_r64
+  public :: qa4_lap3ddlp_translate_edge_integrand_r64, qa4_lap3dslp_translate_edge_integrand_r64
+  public :: qa4_lap3dslpn_translate_edge_integrand_r64, qa4_lap3ddlpn_translate_edge_integrand_r64
+  public :: qa4_lap3ddlpnn_translate_edge_integrand_r64, qa4_sto3d_translate_edge_integrand_r64
   public :: qa_lap3ddlp_translate_r64, qa_lap3dslp_translate_r64, qa_lap3ddlpn_translate_r64
   public :: qa_lap3ddlp_edge_integrand_r64, qa_lap3dslp_edge_integrand_r64, qa_lap3ddlpn_edge_integrand_r64
   ! The rows of a matrix from its edges.
@@ -125,6 +149,9 @@ module quatapprox
   end interface
   interface qa_lap3ddlpnn_translate_edge_integrand_r64
     procedure qa8_lap3ddlpnn_translate_edge_integrand_r64
+  end interface
+  interface qa_sto3d_translate_edge_integrand_r64
+    procedure qa8_sto3d_translate_edge_integrand_r64
   end interface
   interface qa_lap3ddlp_edge_integrand_r64
     procedure edge_integrand_raw
@@ -1399,7 +1426,7 @@ contains
   ! the three edges in turn, each starting where the one before ends.
   ! moments, int t^k/R dt for k=0:3 with the edge at t in (-1,1), takes the
   ! place of w1, which is then not used.
-  subroutine qa_lap3ddlp_edge_integration_r64(m, tx, sxbd, dsxbd, nc, a, tgl, w1, omega, pot, moments)
+  subroutine qa4_lap3ddlp_translate_edge_integrand_r64(m, tx, sxbd, dsxbd, nc, a, tgl, w1, omega, pot, moments)
     use qa4_lap3d_mod, only: adjoint_first, adjoint_term, adjoint_value, edge_weights, harmonic_index, &
          harmonic_value, nedge, nsource, order4_tables, quaternion_rows
     integer(int64), intent(in) :: m
@@ -1412,7 +1439,7 @@ contains
 
     if (m <= 0) return
     call order4_tables()
-    if (qa4_dlp_edge_integration(m,tx,sxbd,dsxbd,nc,a,harmonic_index,harmonic_value,adjoint_first, &
+    if (qa4_lap3ddlp_translate_edge_integrand(m,tx,sxbd,dsxbd,nc,a,harmonic_index,harmonic_value,adjoint_first, &
          adjoint_term,adjoint_value,tgl,w1,omega,moments,pot) == 0) return
     ! In a block: arrays sized by m or nc come from the heap at its entry.
     block
@@ -1459,7 +1486,7 @@ contains
   ! As the DLP's, by parts over 1/R alone, from the SSQ weights w1 and the
   ! solid angle omega of the gauge direction, 2*pi more for self targets, or
   ! from the moments in place of w1.
-  subroutine qa_lap3dslpn_edge_integration_r64(m, tx, sxbd, dsxbd, nc, a, tgl, w1, omega, grad, moments)
+  subroutine qa4_lap3dslpn_translate_edge_integrand_r64(m, tx, sxbd, dsxbd, nc, a, tgl, w1, omega, grad, moments)
     use qa4_lap3d_mod, only: adjoint_first, adjoint_term, adjoint_value, component_sign, cross, edge_weights, &
          harmonic_index, harmonic_value, nedge, nsource, order4_tables, quaternion_rows
     integer(int64), intent(in) :: m
@@ -1472,7 +1499,7 @@ contains
 
     if (m <= 0) return
     call order4_tables()
-    if (qa4_slpn_edge_integration(m,tx,sxbd,dsxbd,nc,a,harmonic_index,harmonic_value,adjoint_first, &
+    if (qa4_lap3dslpn_translate_edge_integrand(m,tx,sxbd,dsxbd,nc,a,harmonic_index,harmonic_value,adjoint_first, &
          adjoint_term,adjoint_value,tgl,w1,omega,moments,grad) == 0) return
     block
       real(real64) :: v1(12,m), rows(m,nsource,4), q(4)
@@ -1528,7 +1555,7 @@ contains
   ! from the SSQ weights w1 of 1/R at the edge nodes and the solid angle
   ! omega of the frame's z axis, 2*pi more for self targets, or from the
   ! moments in place of w1, whose first extent may be larger than 4.
-  subroutine qa_lap3dslp_edge_integration_r64(m, tx, sxbd, dsxbd, nc, c, tgl, w1, omega, pot, moments)
+  subroutine qa4_lap3dslp_translate_edge_integrand_r64(m, tx, sxbd, dsxbd, nc, c, tgl, w1, omega, pot, moments)
     use qa4_lap3d_mod, only: edge_weights, harmonic_rows, nbasis, nedge
     integer(int64), intent(in) :: m
     integer, intent(in) :: nc
@@ -1540,7 +1567,7 @@ contains
     if (m <= 0) return
     nm=4
     if (present(moments)) nm=size(moments,1)
-    if (qa4_slp_edge_integration(m,tx,sxbd,dsxbd,nc,c,tgl,w1,omega,nm,moments,pot) == 0) return
+    if (qa4_lap3dslp_translate_edge_integrand(m,tx,sxbd,dsxbd,nc,c,tgl,w1,omega,nm,moments,pot) == 0) return
     block
       real(real64) :: v1(12,m), row(nbasis)
 
@@ -1554,7 +1581,7 @@ contains
 
   ! 4 pi times the gradient of the DLP: grad J, by components, densities and
   ! targets. The weights w1, the roots and the K3 remainder's moments are
-  ! those of qa_lap3ddlp_edge_integration_r64. For c of the SLP leave out
+  ! those of qa_lap3ddlp_translate_edge_integrand_r64. For c of the SLP leave out
   ! rfc, troot and correction: phi is 0 on the patch, and dropping the edge
   ! integral of the fit's phi over R^3, noise that grows as 1/distance to an
   ! edge, gives the SLP's gradient from the weights w1 alone, or from the
@@ -1562,7 +1589,7 @@ contains
   ! with int t^k/R^3 dt, k=0:5, for the pairs with rfc < 4, and then troot,
   ! correction and w1 hold those with rfc = 4 alone, one after the other, as
   ! linepot_build_ssq_weights_r64 leaves them with nq.
-  subroutine qa_lap3ddlpn_edge_integration_r64(m, tx, sxbd, dsxbd, nc, c, tgl, rfc, troot, correction, &
+  subroutine qa4_lap3ddlpn_translate_edge_integrand_r64(m, tx, sxbd, dsxbd, nc, c, tgl, rfc, troot, correction, &
                                                 w1, omega, grad, moments)
     use qa4_lap3d_mod, only: cross, edge_weights, harmonic_basis, harmonic_gradient, harmonic_rows, nbasis, &
          nedge
@@ -1578,7 +1605,7 @@ contains
     integer :: i, k, a
 
     if (m <= 0) return
-    if (qa4_dlpn_edge_integration(m,tx,sxbd,dsxbd,nc,c,tgl,rfc,troot,correction,w1,omega,moments,grad) == 0) return
+    if (qa4_lap3ddlpn_translate_edge_integrand(m,tx,sxbd,dsxbd,nc,c,tgl,rfc,troot,correction,w1,omega,moments,grad) == 0) return
     block
       real(real64) :: v1(12,m), v3(3,12,m), row(nbasis)
       real(real64) :: dc(nbasis,nc,3), phi(nc,12), dphi(3,nc,12), h(nbasis)
@@ -1620,7 +1647,7 @@ contains
   ! of component a, averaged with a and j exchanged. The average drops the
   ! antisymmetric term phi (tau x e_j)_a/R^3 and is more accurate.
   ! moments(16,3,m) go on with int t^k/R^5 dt, k=0:5.
-  subroutine qa_lap3ddlpnn_edge_integration_r64(m, tx, sxbd, dsxbd, nc, c, tgl, rfc, troot, correction, &
+  subroutine qa4_lap3ddlpnn_translate_edge_integrand_r64(m, tx, sxbd, dsxbd, nc, c, tgl, rfc, troot, correction, &
                                                  w1, omega, hess, moments)
     use qa4_lap3d_mod, only: cross, edge_weights, harmonic_basis, harmonic_gradient, harmonic_rows, nbasis, &
          nedge
@@ -1636,7 +1663,7 @@ contains
     integer :: i, j, k, a, q
 
     if (m <= 0) return
-    if (qa4_dlpnn_edge_integration(m,tx,sxbd,dsxbd,nc,c,tgl,rfc,troot,correction,w1,omega,moments,hess) == 0) return
+    if (qa4_lap3ddlpnn_translate_edge_integrand(m,tx,sxbd,dsxbd,nc,c,tgl,rfc,troot,correction,w1,omega,moments,hess) == 0) return
     block
       real(real64) :: v1(12,m), v3(3,12,m), vr(3,12,m), v5(5,12,m), row(nbasis)
       real(real64) :: dc(nbasis,nc,3), ddc(nbasis,nc,3,3), phi(nc,12), dphi(3,nc,12), tphi(3,nc,12), ddphi(3,3,nc,12)
@@ -1796,13 +1823,13 @@ contains
 
   ! 8 pi times the SLP or 4 pi times the DLP, SLPn and DLPn u(3,nc,m) at the
   ! targets tx, the tractions along the targets' normals tnx, from linepot16's
-  ! weights w1, the roots and remainders of qa_lap3ddlpn_edge_integration_r64
-  ! and the solid angle omega as in qa_lap3dslp_edge_integration_r64. The SLP
-  ! takes w1 alone, or the moments of qa_lap3dslp_edge_integration_r64 in its
+  ! weights w1, the roots and remainders of qa_lap3ddlpn_translate_edge_integrand_r64
+  ! and the solid angle omega as in qa_lap3dslp_translate_edge_integrand_r64. The SLP
+  ! takes w1 alone, or the moments of qa_lap3dslp_translate_edge_integrand_r64 in its
   ! place, and a depth of 2 is the DLPn's. moments with a depth of 1 are those
-  ! of qa_lap3ddlpn_edge_integration_r64. The DLPn's go on with int t^k/R^3 dt
+  ! of qa_lap3ddlpn_translate_edge_integrand_r64. The DLPn's go on with int t^k/R^3 dt
   ! and int t^k/R^5 dt, k=0:7, as its terms over R^5 are of higher degree.
-  subroutine qa_sto3d_edge_integration_r64(ikernel, m, tx, tnx, sxbd, dsxbd, nc, c, e, v, tgl, rfc, troot, depth, &
+  subroutine qa4_sto3d_translate_edge_integrand_r64(ikernel, m, tx, tnx, sxbd, dsxbd, nc, c, e, v, tgl, rfc, troot, depth, &
                                             correction, w1, omega, u, moments)
     use qa4_sto3d_mod, only: edge_sums, nb, nbasis, nedge, npanel_dlpn, QA4_STO3DDLP, QA4_STO3DDLPN, &
          QA4_STO3DSLP, QA4_STO3DSLPN
@@ -1818,7 +1845,7 @@ contains
     integer :: k, q
 
     if (m <= 0) return
-    if (qa4_sto3d_edge_integration(ikernel,m,tx,tnx,sxbd,dsxbd,nc,c,e,v,tgl,rfc,troot,correction, &
+    if (qa4_sto3d_translate_edge_integrand(ikernel,m,tx,tnx,sxbd,dsxbd,nc,c,e,v,tgl,rfc,troot,correction, &
          w1,omega,moments,u) == 0) return
     block
       real(real64) :: v1(nb,m), row(nbasis), b(0:3)
@@ -1877,7 +1904,7 @@ contains
       end do
     end do
     call qa4_sto3d_build_fit_r64(ikernel,sx,snx,rts,rps,sxbd,dsxbd,du,dv,edge_p,3*nsource,f,c,e,v)
-    call qa_sto3d_edge_integration_r64(ikernel,m,tx,tnx,sxbd,dsxbd,3*nsource,c,e,v,tgl,rfc,troot,depth,correction, &
+    call qa4_sto3d_translate_edge_integrand_r64(ikernel,m,tx,tnx,sxbd,dsxbd,3*nsource,c,e,v,tgl,rfc,troot,depth,correction, &
          w1,omega,u,moments)
   end subroutine
 
@@ -2195,4 +2222,1565 @@ contains
     real(real64) :: b(4)
     b=[a(1),-a(2),-a(3),-a(4)]
   end function
+
+  ! Step 4 of the apply: fit the nf densities f of each patch in its frame.
+  !   DLP and its derivatives   q = [f, 0]
+  !   SLP, SLPn                 q = [0, f R n], n on the side around which the edges wind. The SLP also needs a potential.
+  ! Order 4 has harmonic fits instead of quaternion ones for all but the Laplace DLP and SLPn: phi = f and dphi/dn = 0 for the
+  ! DLP, phi = 0 and dphi/dn = -f for the SLP. The Helmholtz operators are Laplace ones here, with nf densities. So is the matrix,
+  ! but for Stokes, which has fits of its own and does not look at f.
+  subroutine qa_build_fit_r64(ikernel,ref,device,npatches,frame,nv,sx,snx,rts,rps,r_vert,nr,edge,deriv,nd,nf,f,fit,info)
+    use iso_c_binding, only: c_int, c_int32_t, c_int64_t
+    integer, intent(in) :: ikernel
+    type(qa_tables), intent(in) :: ref
+    integer, intent(in) :: device,npatches
+    real(real64), intent(in) :: frame(13,npatches)           ! rotation, origin and scale
+    integer, intent(in) :: nv
+    real(real64), intent(in) :: sx(3,nv,npatches),snx(3,nv,npatches),rts(3,nv,npatches),rps(3,nv,npatches),r_vert(3,3,npatches)
+    integer, intent(in) :: nr
+    real(real64), intent(in) :: edge(3,nr,3,npatches),deriv(3,nr,3,npatches)
+    integer, intent(in) :: nd,nf
+    real(real64), intent(in) :: f(nd,nv,nf,npatches)
+    real(real64), intent(out), target :: fit(merge(ref%nmap(ikernel),ref%nfit(ikernel),nf>1),npatches)
+    integer, intent(out) :: info
+    real(real64) :: rot(3,3),origin(3),alpha,orientation,sxt(3,136),normal(3,136),local_edge(3,48),local_deriv(3,48)
+    real(real64) :: ft(3,136),area(3),y(3),dy(3)             ! all as large as order 16 needs
+    real(real64), allocatable :: q(:,:,:)                                ! orders 16 and 8
+    real(real64), allocatable :: md(:,:),lu(:,:,:),fm(:,:),b(:,:,:)      ! order 16
+    complex(real64), allocatable :: h(:,:)
+    integer :: pivots(136)
+    type(qa_sto3d_fit) :: fit8
+    type(qa_sto3d_fit_map), pointer :: map8
+    integer(c_int32_t) :: bad
+    logical :: slp,slpn
+    integer :: e,i,k,l,m,n,p
+
+    if (device/=0) then                                      ! the GPU: frame has the edges too. No code yet: order 4
+      info=qa8_gpu_build_fit_r64(ikernel,nv,npatches,frame,f,fit,ref%gpu)
+      return
+    end if
+    info=0
+    slp=ikernel==3.or.ikernel==7
+    slpn=ikernel==2.or.ikernel==8
+    n=nv
+    if (nv/=10.and.ikernel<10) allocate(q(4,nv,nf))
+    if (nv==136.and.ikernel<10) then
+      allocate(md(4*n,4*n),lu(n,n,4),fm(merge(n,0,slp),n),b(nf,n,4))
+      if (slp) allocate(h(nmodes,n))
+    end if
+    do p=1,npatches
+      rot(:,1)=frame(1:3,p); rot(:,2)=frame(4:6,p); rot(:,3)=frame(7:9,p); origin=frame(10:12,p); alpha=frame(13,p)
+      ! The area vector int y x dy/2 of the closed edge, times 2, tells on which side of the patch the normals are.
+      area=0
+      do e=1,3
+        do i=1,size(ref%tgl)
+          y=edge(:,ref%swap+i,e,p)-edge(:,ref%swap+1,1,p)
+          dy=deriv(:,ref%swap+i,e,p)
+          area=area+ref%wgl(i)*[y(2)*dy(3)-y(3)*dy(2),y(3)*dy(1)-y(1)*dy(3),y(1)*dy(2)-y(2)*dy(1)]
+        end do
+      end do
+      orientation=sign(1._real64,dot_product(area,sum(snx(:,:,p),dim=2)))
+      do i=1,nv
+        y=sx(:,i,p)-origin; dy=snx(:,i,p)
+        sxt(:,i)=alpha*(rot(:,1)*y(1)+rot(:,2)*y(2)+rot(:,3)*y(3))
+        normal(:,i)=orientation*(rot(:,1)*dy(1)+rot(:,2)*dy(2)+rot(:,3)*dy(3))
+      end do
+      do e=1,3
+        do i=1,ref%nroot
+          y=edge(:,i,e,p)-origin; dy=deriv(:,i,e,p)
+          local_edge(:,(e-1)*ref%nroot+i)=alpha*(rot(:,1)*y(1)+rot(:,2)*y(2)+rot(:,3)*y(3))
+          local_deriv(:,(e-1)*ref%nroot+i)=alpha*(rot(:,1)*dy(1)+rot(:,2)*dy(2)+rot(:,3)*dy(3))
+        end do
+      end do
+      if (ikernel>=10) then
+        do i=1,nv
+          ft(:,i)=rot(:,1)*f(1,i,1,p)+rot(:,2)*f(2,i,1,p)+rot(:,3)*f(3,i,1,p)
+        end do
+        select case (nv+merge(1,0,nf>1))
+        case (136)
+          call qa16_sto3d_build_fit_r64(ikernel,sxt,normal,local_edge,ft,fit(1,p),info)
+        case (137)
+          call qa16_sto3d_build_fit_map_r64(ikernel,sxt,normal,local_edge,local_deriv,ref,fit(1,p),info)
+        case (37)
+          call c_f_pointer(c_loc(fit(217,p)),map8)
+          call qa_sto3d_build_fit_map_r64(int(ikernel,c_int),sxt,normal,ref%fit_order,ref%koorn_u,ref%koorn_v, &
+               int(ref%nbd,c_int64_t),local_edge,local_deriv,map8,bad)
+          fit(:216,p)=reshape([sxt(:,:36),normal(:,:36)],[216])      ! step 7 needs the nodes too
+          info=bad
+        case (36)
+          call qa8_sto3d_build_fit_r64(int(ikernel,c_int),sxt,normal,ref%fit_order,ft,int(ref%nbd,c_int64_t),local_edge, &
+               local_deriv, &
+               fit8,bad)
+          fit(:,p)=[fit8%coef,fit8%line]
+          info=bad
+        case default
+          stokes4: block
+            real(real64) :: ru(3,10),rv(3,10)
+
+            do i=1,10
+              y=alpha*rts(:,i,p); dy=alpha*rps(:,i,p)
+              ru(:,i)=rot(:,1)*y(1)+rot(:,2)*y(2)+rot(:,3)*y(3)
+              rv(:,i)=rot(:,1)*dy(1)+rot(:,2)*dy(2)+rot(:,3)*dy(3)
+            end do
+            if (nf>1) then                                   ! the kernel of step 7 fits all densities by itself
+              fit(:,p)=reshape([sxt(:,:10),normal(:,:10),ru,rv],[120])
+            else                                             ! c(3,0:3,25), e(3,0:3,12) and v(5,12)
+              call qa4_sto3d_build_fit_r64(ikernel,sxt,normal,ru,rv,local_edge,local_deriv,ref%du,ref%dv,ref%edge_p,1,ft, &
+                   fit(1,p),fit(301,p),fit(445,p))
+            end if
+          end block stokes4
+        end select
+        if (info/=0) return
+        cycle
+      end if
+      if (ref%nv/=10) then
+        if (slp.or.slpn) then
+          do k=1,nf
+            do i=1,nv
+              q(:,i,k)=[0._real64,normal(:,i)*f(1,i,k,p)]
+            end do
+          end do
+        else
+          q(1,:,:)=f(1,:,:,p); q(2:,:,:)=0
+        end if
+      end if
+      select case (ref%nv)
+      case (136)
+        ! Solve Q a = q at the nodes, Q the gradients of the harmonics there. One Laplace density may take GMRES. The single
+        ! layer's potential comes from a second fit, Q g = -F a with the harmonics F = Im h of order m > 0.
+        ! Laplace: fit = a(4,136), then g. Helmholtz: a(136,nf) by components, then g; for the SLPn the seven sums of the
+        ! components that the eight products of a quaternion multiplication take.
+        call qa_lap3ddlp_build_matrix_r64(sxt,md)
+        if (slp) then
+          call qa_solid_harmonics_r64(int(n,int64),sxt,h)
+          do l=1,nterms
+            do m=1,l
+              fm(:,l*(l-1)/2+m)=aimag(h(l*l+l+m+1,:))
+            end do
+          end do
+        end if
+        if (ikernel<6.and.nf==1) then
+          call qa_lap3d_fit_density_r64(md,transpose(q(:,:,1)),.not.(slp.or.slpn),.true.,slp, &
+               alpha*matmul(rot,r_vert(:,:,p)-spread(origin,2,3)),sxt,ref%refxy,ref%poly2,ref%zref_inv,ref%dxi,ref%deta, &
+               fm,lu,pivots,fit(4*n+1,p),fit(1,p),info)
+          if (info/=0) return
+          cycle
+        end if
+        lu(:,:,1)=0
+        do i=1,3
+          lu(:,:,i+1)=md(i*n+1:(i+1)*n,:n)
+        end do
+        call quaternion_factor(n,lu,pivots,info)
+        if (info/=0) return
+        do i=1,4
+          b(:,:,i)=transpose(q(i,:,:))
+        end do
+        call quaternion_solve(n,nf,lu,pivots,b)
+        do k=1,nf
+          m=n*(k-1)
+          if (slpn) then
+            m=m+1
+            fit(m       :m+n-1       ,p)=b(k,:,1)+b(k,:,2)
+            fit(m+  n*nf:m+n-1+  n*nf,p)=b(k,:,3)+b(k,:,4)
+            fit(m+2*n*nf:m+n-1+2*n*nf,p)=b(k,:,2)-b(k,:,1)
+            fit(m+3*n*nf:m+n-1+3*n*nf,p)=b(k,:,2)+b(k,:,3)
+            fit(m+4*n*nf:m+n-1+4*n*nf,p)=b(k,:,2)-b(k,:,3)
+            fit(m+5*n*nf:m+n-1+5*n*nf,p)=b(k,:,1)-b(k,:,4)
+            fit(m+6*n*nf:m+n-1+6*n*nf,p)=b(k,:,1)+b(k,:,4)
+          else
+            do i=1,4
+              fit(4*m+(i-1)*n+1:4*m+i*n,p)=b(k,:,i)
+            end do
+          end if
+        end do
+        if (slp) then
+          do i=1,4
+            call dgemm('T','T',nf,n,n,-1._real64,fit((i-1)*n+1,p),4*n,fm,n,0._real64,b(1,1,i),nf)
+          end do
+          call quaternion_solve(n,nf,lu,pivots,b)
+          do k=1,nf
+            do i=1,4
+              fit(4*n*(nf+k-1)+(i-1)*n+1:4*n*(nf+k-1)+i*n,p)=b(k,:,i)
+            end do
+          end do
+        end if
+      case (36)
+        if (slp) then
+          call qa_lap3dslp_build_fit_r64(int(nf,int64),sxt,ref%fit_order,q,fit(1,p),fit(400*nf+1,p),info)
+        else
+          call qa_lap3ddlp_build_fit_r64(int(nf,int64),sxt,ref%fit_order,q,fit(1,p),info)
+        end if
+      case default
+        if (ikernel==1) then
+          if (nf==1) call qa4_lap3ddlp_build_fit_r64(sxt,f(1,:,1,p),fit(1,p))
+          if (nf>1) call qa_lap3ddlp_build_fit_map_r64(sxt,fit(1,p))
+        else if (ikernel==2) then
+          if (nf==1) then
+            do i=1,nv
+              ft(:,i)=-f(1,i,1,p)*normal(:,i)
+            end do
+            call qa_lap3dslpn_build_fit_r64(sxt,1,ft,fit(1,p))
+          else
+            ! The fit to -n at node k alone is that to 1 there times the quaternion [0,-n].
+            vector4: block
+              real(real64) :: map(4,10,10)
+
+              call qa_lap3ddlp_build_fit_map_r64(sxt,map)
+              do k=1,nf
+                y=-normal(:,k)
+                do i=1,10
+                  l=4*(i-1)+40*(k-1)
+                  fit(l+1:l+4,p)=[-sum(map(2:,i,k)*y),map(1,i,k)*y(1)+map(3,i,k)*y(3)-map(4,i,k)*y(2), &
+                      map(1,i,k)*y(2)+map(4,i,k)*y(1)-map(2,i,k)*y(3),map(1,i,k)*y(3)+map(2,i,k)*y(2)-map(3,i,k)*y(1)]
+                end do
+              end do
+            end block vector4
+          end if
+        else
+          order4: block
+            real(real64) :: rhs(25,nf)                       ! the values, the normal derivatives and those on the edges
+
+            do k=1,nf
+              rhs(:,k)=0
+              if (slp.or.slpn) then
+                rhs(11:20,k)=-f(1,:,k,p)
+              else
+                rhs(:10,k)=f(1,:,k,p)
+                do i=1,10
+                  do l=1,5
+                    rhs(20+l,k)=rhs(20+l,k)+ref%edge_p(qa_lap3d_fit_nodes(l),i)*f(1,i,k,p)
+                  end do
+                end do
+              end if
+            end do
+            call qa_lap3d_build_fit_r64(sxt,normal,local_edge,nf,rhs,fit(1,p))
+          end block order4
+        end if
+      end select
+      if (info/=0) return
+    end do
+  end subroutine
+
+  ! Order 16 of Stokes in the patch's frame, where the nodes sx, the normals snx, the edge nodes sxbd and the density f are. The
+  ! four operators are sums of Laplace ones, with c the mean node, r = x-y and C[q] of the top of this file:
+  !   SLP    2 u = S[f] + grad S[(y-c).f] - (x-c)_j grad S[f_j]
+  !   DLP    u = D[f] - vec C[(y-x)_j grad_s f_j] + (1/(4 pi)) int_edges (y-x).f r x dl/|r|^3
+  !   SLPn   t = (a.grad) S[f] + vec C[W[(y-x).a f]] + edges, W[v] = grad_s(n.v) + (div_s v - (div_s n) n.v) n
+  !   DLPn   the same with g = n_j grad_s f_j - (div_s f) n in place of f, twice W, and - grad_s f_j
+  ! grad_s is the surface gradient, from a first fit of f and n, for the DLPn also of g. layerpot16's sto3d_close.f90 derives them.
+  ! fit has the ncol columns (544,ncol) that the moments of the target multiply, 3 more for the SLP's potential or f, n and g at
+  ! the 48 edge nodes, and c.
+  subroutine qa16_sto3d_build_fit_r64(ikernel,sx,snx,sxbd,f,fit,info)
+    integer, intent(in) :: ikernel
+    real(real64), intent(in) :: sx(3,nsource),snx(3,nsource),sxbd(3,48),f(3,nsource)
+    real(real64), intent(out) :: fit(*)
+    integer, intent(out) :: info
+    integer, parameter :: n=nsource
+    ! The vector component q of C[Q a] has a times a conjugate unit: column 4 (q-1)+k is sgn(k,q) a(:,from(k,q)).
+    integer, parameter :: from(4,3)=reshape([2,1,4,3, 3,4,1,2, 4,3,2,1],[4,3])
+    integer, parameter :: sgn(4,3)=reshape([1,-1,-1,1, 1,1,-1,-1, 1,-1,1,-1],[4,3])
+    real(real64), allocatable :: md(:,:),lu(:,:,:),fm(:,:),b(:,:,:)
+    real(real64) :: grads(3,n,9),grad(n,3,3),values(48,3),a(4,n,3),fe(9,48),c(3),g(3,n),v(3),w(3),kappa,s,div,t
+    complex(real64), allocatable :: h(:,:)
+    integer :: pivots(n),at,first,i,j,k,l,m,pass,q
+    logical :: dlpn
+
+    allocate(md(4*n,4*n),lu(n,n,4))
+    call qa_lap3ddlp_build_matrix_r64(sx,md)
+    lu(:,:,1)=0
+    do i=1,3
+      lu(:,:,i+1)=md(i*n+1:(i+1)*n,:n)
+    end do
+    call quaternion_factor(n,lu,pivots,info)
+    if (info/=0) return
+    c=sum(sx,dim=2)/n
+    dlpn=ikernel==13
+
+    ! The surface gradients at the nodes and the values on the edges of f, for the SLPn and DLPn of n, and for the DLPn of g: from
+    ! fits of the three components one by one, or of all three as [0, v].
+    do pass=1,merge(0,merge(1,merge(3,2,dlpn),ikernel==10),ikernel==11)
+      select case (pass)
+      case (1); g=f
+      case (2); g=snx
+      case (3)
+        do k=1,n
+          div=grads(1,k,1)+grads(2,k,2)+grads(3,k,3)
+          g(:,k)=matmul(grads(:,k,:3),snx(:,k))-div*snx(:,k)
+        end do
+      end select
+      first=3*pass-2
+      if (allocated(b)) deallocate(b)
+      if (pass==2.or.pass==1.and.ikernel==12) then
+        allocate(b(1,n,4))
+        b(1,:,1)=0; b(1,:,2:)=transpose(g)
+        call quaternion_solve(n,1,lu,pivots,b)
+        do q=1,3
+          do k=1,4
+            a(k,:,q)=sgn(k,q)*b(1,:,from(k,q))
+          end do
+        end do
+      else
+        allocate(b(3,n,4))
+        b(:,:,1)=g; b(:,:,2:)=0
+        call quaternion_solve(n,3,lu,pivots,b)
+        do q=1,3
+          a(:,:,q)=transpose(b(q,:,:))
+        end do
+      end if
+      if (ikernel==10) then
+        do i=1,3
+          fit(4*n*(11+i)+1:4*n*(12+i))=reshape(b(i,:,:),[4*n])
+        end do
+      end if
+      call qa_fit_trace3(int(n+48,int64),reshape([sx,sxbd],[3,n+48]),a,grad,values)
+      do i=1,3
+        do k=1,n
+          v=grad(k,:,i)
+          grads(:,k,first+i-1)=v-dot_product(snx(:,k),v)*snx(:,k)
+        end do
+        fe(first+i-1,:)=values(:,i)
+      end do
+    end do
+
+    ! The densities of the layers, and their fits: the vector part of C in the first 12 columns.
+    m=merge(4,7,ikernel<=11)
+    if (allocated(b)) deallocate(b)
+    allocate(b(m,n,4))
+    b(:,:,1)=0
+    select case (ikernel)
+    case (11)
+      ! [0, sigma n] for the components of f and (y-c).f
+      do k=1,n
+        do q=1,3
+          b(:,k,q+1)=[f(:,k),dot_product(sx(:,k)-c,f(:,k))]*snx(q,k)
+        end do
+      end do
+    case (10)
+      do k=1,n
+        do q=1,3
+          b(q,k,2:4)=grads(:,k,q)
+        end do
+        b(4,k,2:4)=matmul(grads(:,k,:3),sx(:,k)-c)
+      end do
+    case default
+      do k=1,48
+        fe(4:6,k)=fe(4:6,k)/norm2(fe(4:6,k))
+      end do
+      if (.not.dlpn) g=f
+      ! W of g, then the densities of the three directions of a and of a.grad.
+      t=merge(2,1,dlpn)
+      i=merge(6,0,dlpn)                                      ! grads(:,:,i+1:i+3) are g's
+      do k=1,n
+        s=dot_product(snx(:,k),g(:,k))
+        kappa=grads(1,k,4)+grads(2,k,5)+grads(3,k,6)
+        w=matmul(grads(:,k,i+1:i+3),snx(:,k))+matmul(grads(:,k,4:6),g(:,k)) &
+            +(grads(1,k,i+1)+grads(2,k,i+2)+grads(3,k,i+3)-kappa*s)*snx(:,k)
+        b(1,k,2:4)=w
+        do q=1,3
+          v=g(q,k)*snx(:,k)
+          if (dlpn) v=v-grads(:,k,q)
+          b(q+4,k,2:4)=v
+          v=v+t*((sx(q,k)-c(q))*w-2*snx(q,k)*s*snx(:,k))
+          v(q)=v(q)+t*s
+          b(q+1,k,2:4)=v
+        end do
+      end do
+    end select
+    call quaternion_solve(n,m,lu,pivots,b)
+    do i=1,4
+      do q=1,3
+        do k=1,4
+          l=n*(12*(i-1)+4*(q-1)+k-1)
+          fit(l+1:l+n)=sgn(k,q)*b(i,:,from(k,q))
+        end do
+      end do
+    end do
+
+    ! (a.grad) S has a on the derivative and not on the density: column 3 j+i takes component j of density i.
+    do i=1,m-4
+      do j=1,3
+        do k=1,4
+          l=n*(4*(3*j+i-1)+k-1)
+          fit(l+1:l+n)=fit(l+1:l+n)+sgn(k,j)*b(i+4,:,from(k,j))
+        end do
+      end do
+    end do
+
+    ! The SLP's potentials of the first three: Q G = -F D, with the harmonics F = Im h of order m > 0.
+    at=4*n*merge(15,12,ikernel<=11)                          ! where the columns end
+    if (ikernel==11) then
+      allocate(fm(n,n),h(nmodes,n))
+      call qa_solid_harmonics_r64(int(n,int64),sx,h)
+      do l=1,nterms
+        do m=1,l
+          fm(:,l*(l-1)/2+m)=aimag(h(l*l+l+m+1,:))
+        end do
+      end do
+      do i=1,3
+        fit(at+4*n*(i-1)+1:at+4*n*i)=reshape(b(i,:,:),[4*n])
+      end do
+      b=reshape(b(:3,:,:),[3,n,4])
+      do q=1,4
+        g=b(:,:,q)
+        call dgemm('N','T',3,n,n,-1._real64,g,3,fm,n,0._real64,b(1,1,q),3)
+      end do
+      call quaternion_solve(n,3,lu,pivots,b)
+      do i=1,3
+        fit(4*n*(11+i)+1:4*n*(12+i))=reshape(b(i,:,:),[4*n])
+      end do
+      at=at+12*n
+    else
+      i=merge(3,merge(9,6,dlpn),ikernel==10)
+      fit(at+1:at+i*48)=reshape(fe(:i,:),[i*48])
+      at=at+i*48
+    end if
+    fit(at+1:at+3)=c
+  end subroutine
+
+  ! The same for the matrix: the Koornwinder modes of the density in place of f, for each of its three directions.
+  !   K = H e_b, H v = Im(conj(M) C [0,v]), are the rows of C[.] for the moments M of a target and the fits C of the modes. qp has
+  !   the sums of the parts of C for the eight real products of conj(M) C.
+  ! After qp, (136,136,8), fit has
+  !   SLP    the fits D and G of the potential, (544,136) each,
+  !   DLP    the modes' surface gradients at the nodes, (3,136,136), and their values on the edges, (48,136),
+  !   SLPn   W[f] at the nodes, (3,136,3,136), and n.f and (dy x n).f on the edges, (2,48,3,136),
+  !   DLPn   W[g], then g at the nodes, both as W[f], n.g and (dy x n).g on the edges, then grad_s f and f on the edges as the DLP
+  !          has, all for the density at each node and not for the modes,
+  ! and last the nodes and their normals.
+  subroutine qa16_sto3d_build_fit_map_r64(ikernel,sx,snx,sxbd,dsxbd,ref,fit,info)
+    integer, intent(in) :: ikernel
+    real(real64), intent(in) :: sx(3,nsource),snx(3,nsource),sxbd(3,48),dsxbd(3,48)
+    type(qa_tables), intent(in) :: ref
+    real(real64), intent(out), target :: fit(ref%nmap(ikernel))
+    integer, intent(out) :: info
+    integer, parameter :: n=nsource,nn=n*n
+    integer, parameter :: from(4,3)=reshape([2,1,4,3, 3,4,1,2, 4,3,2,1],[4,3])      ! as in qa16_sto3d_build_fit_r64
+    integer, parameter :: sgn(4,3)=reshape([1,-1,-1,1, 1,1,-1,-1, 1,-1,1,-1],[4,3])
+    real(real64), allocatable :: md(:,:),lu(:,:,:),fm(:,:),b(:,:,:),bn(:,:,:),many(:,:,:),mgrad(:,:,:),mval(:,:),part(:,:)
+    real(real64), allocatable, target :: mode_grad(:,:,:),mode_edge(:,:)
+    real(real64), allocatable :: grad_g(:,:,:,:),edge_g(:,:)
+    complex(real64), allocatable :: h(:,:)
+    real(real64), pointer, contiguous :: qp(:,:,:),sgrad(:,:,:),sedge(:,:),dgrad(:,:,:),dedge(:,:)
+    real(real64), pointer, contiguous :: w(:,:,:,:),g(:,:,:,:),val(:,:,:,:)
+    real(real64) :: x(3,n+48),a(4,n,3),grad(n,3,3),values(48,3),gradn(3,3,n),kappa(n),en(3,48),dxn(3,48)
+    real(real64) :: v(3),gv(3,3),gs(3),phi,q,div
+    integer :: pivots(n),i,ip,im,j,k,l,m
+
+    allocate(md(4*n,4*n),lu(n,n,4),b(n,n,4))
+    call qa_lap3ddlp_build_matrix_r64(sx,md)
+    lu(:,:,1)=0
+    do i=1,3
+      lu(:,:,i+1)=md(i*n+1:(i+1)*n,:n)
+    end do
+    call quaternion_factor(n,lu,pivots,info)
+    if (info/=0) return
+    b=0
+    do k=1,n
+      if (ikernel==11) then
+        do i=1,3
+          b(k,:,i+1)=snx(i,:)*ref%koorn_v(:,ref%koorn_order(k))
+        end do
+      else
+        b(k,:,1)=ref%koorn_v(:,ref%koorn_order(k))
+      end if
+    end do
+    call quaternion_solve(n,n,lu,pivots,b)
+    qp(1:n,1:n,1:8)=>fit(:8*nn)
+    qp(:,:,1)=transpose(b(:,:,3)+b(:,:,4)); qp(:,:,4)=transpose(b(:,:,3)-b(:,:,4))
+    qp(:,:,2)=transpose(b(:,:,2)+b(:,:,1)); qp(:,:,3)=transpose(b(:,:,2)-b(:,:,1))
+    qp(:,:,5)=transpose(b(:,:,2)+b(:,:,3)); qp(:,:,6)=transpose(b(:,:,2)-b(:,:,3))
+    qp(:,:,7)=transpose(b(:,:,1)+b(:,:,4)); qp(:,:,8)=transpose(b(:,:,1)-b(:,:,4))
+    l=ref%nmap(ikernel)
+    fit(l-6*n+1:l)=reshape([sx,snx],[6*n])
+    x(:,:n)=sx; x(:,n+1:)=sxbd
+
+    if (ikernel==11) then
+      ! Q G = -F D, with the harmonics F = Im h of order m > 0.
+      do k=1,n
+        fit(8*nn+4*n*(k-1)+1:8*nn+4*n*k)=reshape(b(k,:,:),[4*n])
+      end do
+      allocate(fm(n,n),h(nmodes,n))
+      call qa_solid_harmonics_r64(int(n,int64),sx,h)
+      do l=1,nterms
+        do m=1,l
+          fm(:,l*(l-1)/2+m)=aimag(h(l*l+l+m+1,:))
+        end do
+      end do
+      do i=1,4
+        call dgemm('T','T',n,n,n,-1._real64,fit(8*nn+(i-1)*n+1),4*n,fm,n,0._real64,b(1,1,i),n)
+      end do
+      call quaternion_solve(n,n,lu,pivots,b)
+      do k=1,n
+        fit(12*nn+4*n*(k-1)+1:12*nn+4*n*k)=reshape(b(k,:,:),[4*n])
+      end do
+      return
+    end if
+
+    if (ikernel/=12) then
+      ! The surface gradients of the modes at the nodes, and the modes on the edges.
+      if (ikernel==10) then
+        sgrad(1:3,1:n,1:n)=>fit(8*nn+1:11*nn); sedge(1:48,1:n)=>fit(11*nn+1:11*nn+48*n)
+      else
+        allocate(mode_grad(3,n,n),mode_edge(48,n))
+        sgrad=>mode_grad; sedge=>mode_edge
+      end if
+      do m=1,n,3
+        a=0
+        do i=1,min(3,n-m+1)
+          a(:,:,i)=transpose(b(m+i-1,:,:))
+        end do
+        call qa_fit_trace3(int(n+48,int64),x,a,grad,values)
+        do i=1,min(3,n-m+1)
+          sedge(:,m+i-1)=values(:,i)
+          do k=1,n
+            v=grad(k,:,i)
+            sgrad(:,k,m+i-1)=v-dot_product(snx(:,k),v)*snx(:,k)
+          end do
+        end do
+      end do
+      if (ikernel==10) return
+    end if
+
+    ! The surface gradient of the normal at the nodes, gradn(:,i,k) of its component i, and the normal on the edges.
+    allocate(bn(1,n,4))
+    bn(1,:,1)=0; bn(1,:,2:)=transpose(snx)
+    call quaternion_solve(n,1,lu,pivots,bn)
+    do i=1,3
+      do k=1,4
+        a(k,:,i)=sgn(k,i)*bn(1,:,from(k,i))
+      end do
+    end do
+    call qa_fit_trace3(int(n+48,int64),x,a,grad,values)
+    do k=1,48
+      en(:,k)=values(k,:)/norm2(values(k,:))
+      dxn(:,k)=[dsxbd(2,k)*en(3,k)-dsxbd(3,k)*en(2,k),dsxbd(3,k)*en(1,k)-dsxbd(1,k)*en(3,k),dsxbd(1,k)*en(2,k)-dsxbd(2,k)*en(1,k)]
+    end do
+    do k=1,n
+      do i=1,3
+        v=grad(k,:,i)
+        gradn(:,i,k)=v-dot_product(snx(:,k),v)*snx(:,k)
+      end do
+      kappa(k)=gradn(1,1,k)+gradn(2,2,k)+gradn(3,3,k)
+    end do
+
+    w(1:3,1:n,1:3,1:n)=>fit(8*nn+1:17*nn)
+    if (ikernel==12) then
+      ! W[f] = grad_s(n.f) + (div_s f - kappa n.f) n for f = phi e_i, from the fits of [phi,0] and of [0,phi e_i].
+      val(1:2,1:48,1:3,1:n)=>fit(17*nn+1:17*nn+288*n)
+      allocate(many(4,n,4*n),mgrad(n,3,4*n),mval(48,4*n))
+      do m=1,n
+        many(:,:,m)=transpose(b(m,:,:))
+        do i=1,3
+          do k=1,4
+            many(k,:,n+3*(m-1)+i)=sgn(k,i)*b(m,:,from(k,i))
+          end do
+        end do
+      end do
+      info=qa_sto_slpn_traces(48,x,many,mgrad,mval)
+      if (info/=0) return
+      do m=1,n
+        l=n+3*(m-1)
+        do i=1,3
+          ip=mod(i,3)+1; im=mod(i+1,3)+1
+          do k=1,48
+            v(i)=mval(k,m); v(ip)=mval(k,l+im); v(im)=-mval(k,l+ip)
+            val(1,k,i,m)=dot_product(en(:,k),v); val(2,k,i,m)=dot_product(dxn(:,k),v)
+          end do
+        end do
+        do k=1,n
+          do i=1,3
+            v=mgrad(k,:,l+i)
+            gv(:,i)=v-dot_product(snx(:,k),v)*snx(:,k)
+          end do
+          phi=ref%koorn_v(k,ref%koorn_order(m))
+          v=mgrad(k,:,m)
+          gs=v-dot_product(snx(:,k),v)*snx(:,k)
+          do i=1,3
+            ip=mod(i,3)+1; im=mod(i+1,3)+1
+            w(:,k,i,m)=snx(i,k)*gs+snx(ip,k)*gv(:,im)-snx(im,k)*gv(:,ip)+phi*gradn(:,i,k) &
+                +(gs(i)+gv(ip,im)-gv(im,ip)-kappa(k)*phi*snx(i,k))*snx(:,k)
+          end do
+        end do
+      end do
+      return
+    end if
+
+    ! The DLPn: g = sum_j n_j grad_s f_j - (div_s f) n for f = e_i at node m alone, then the same W of g.
+    g(1:3,1:n,1:3,1:n)=>fit(17*nn+1:26*nn)
+    val(1:2,1:48,1:3,1:n)=>fit(26*nn+1:26*nn+288*n)
+    l=26*nn+288*n
+    dgrad(1:3,1:n,1:n)=>fit(l+1:l+3*nn); dedge(1:48,1:n)=>fit(l+3*nn+1:l+3*nn+48*n)
+    allocate(part(n,3*n),grad_g(3,n,3,n),edge_g(48,3*n))
+    do m=1,n
+      part(m,:n)=ref%koorn_u(ref%koorn_order(m),:)
+    end do
+    call dgemm('N','N',3*n,n,n,1._real64,sgrad,3*n,part,n,0._real64,dgrad,3*n)
+    call dgemm('N','N',48,n,n,1._real64,sedge,48,part,n,0._real64,dedge,48)
+    do m=1,n
+      do k=1,n
+        do i=1,3
+          g(:,k,i,m)=snx(i,k)*dgrad(:,k,m)-dgrad(i,k,m)*snx(:,k)
+        end do
+      end do
+    end do
+    w=0; val=0
+    do j=1,3
+      do m=1,n
+        do i=1,3
+          part(:,3*(m-1)+i)=g(j,:,i,m)
+        end do
+      end do
+      call dgemm('N','N',3*n,3*n,n,1._real64,dgrad,3*n,part,n,0._real64,grad_g,3*n)
+      call dgemm('N','N',48,3*n,n,1._real64,dedge,48,part,n,0._real64,edge_g,48)
+      do m=1,n
+        do i=1,3
+          do k=1,n
+            q=g(j,k,i,m)
+            div=grad_g(j,k,i,m)-kappa(k)*snx(j,k)*q
+            w(:,k,i,m)=w(:,k,i,m)+snx(j,k)*grad_g(:,k,i,m)+q*gradn(:,j,k)+div*snx(:,k)
+          end do
+          do k=1,48
+            val(1,k,i,m)=val(1,k,i,m)+en(j,k)*edge_g(k,3*(m-1)+i)
+            val(2,k,i,m)=val(2,k,i,m)+dxn(j,k)*edge_g(k,3*(m-1)+i)
+          end do
+        end do
+      end do
+    end do
+  end subroutine
+
+  ! Step 4 of the matrix: the same for a density at each node, and for Stokes for each of its directions. Orders 16 and 8 fit
+  ! the Koornwinder modes, the even ones first, and step 7 goes from these to the nodes.
+  subroutine qa_build_fit_map_r64(ikernel,ref,device,npatches,frame,nv,sx,snx,rts,rps,r_vert,nr,edge,deriv,nin,fit,info)
+    integer, intent(in) :: ikernel
+    type(qa_tables), intent(in) :: ref
+    integer, intent(in) :: device,npatches
+    real(real64), intent(in) :: frame(13,npatches)
+    integer, intent(in) :: nv
+    real(real64), intent(in) :: sx(3,nv,npatches),snx(3,nv,npatches),rts(3,nv,npatches),rps(3,nv,npatches),r_vert(3,3,npatches)
+    integer, intent(in) :: nr
+    real(real64), intent(in) :: edge(3,nr,3,npatches),deriv(3,nr,3,npatches)
+    integer, intent(in) :: nin
+    real(real64), intent(out) :: fit(ref%nmap(ikernel),npatches)
+    integer, intent(out) :: info
+    real(real64), allocatable :: f(:,:,:)
+    integer :: k,nd,nf,p
+    info=-3
+    if (device/=0) return
+    info=0
+    nd=ref%nd(ikernel); nf=nd*nv
+    allocate(f(nd,nv,nf))
+    if (nd==1) then
+      do k=1,nv
+        f(1,:,k)=0; f(1,k,k)=1
+        if (nv/=10) f(1,:,k)=ref%koorn_v(:,ref%koorn_order(k))
+      end do
+    end if
+    do p=1,npatches
+      call qa_build_fit_r64(ikernel,ref,device,1,frame(1,p),nv,sx(1,1,p),snx(1,1,p),rts(1,1,p),rps(1,1,p),r_vert(1,1,p), &
+           nr,edge(1,1,1,p),deriv(1,1,1,p),nd,nf,f,fit(1,p),info)
+      if (info/=0) return
+    end do
+  end subroutine
+
+  ! Step 7 of the apply: the fits moved to each target, and their integrals over the three edges, plus the solid angle's term.
+  ! In the patch's frame, where lengths are alpha times as large: the values uc(:,i,k) of density i at the k-th near target,
+  ! in the order of rfc and with the sign for the patch's own normals. nc = 1 is the potential, 3 its gradient, 6 its second
+  ! derivatives xx, xy, xz, yy, yz, zz, and 4 the gradient and the potential.
+  ! The weights of 1/R^p are the same at every order. The integrals of 1/R^3 of the DLP, SLP and SLPn become ones of 1/R by
+  ! parts. Only the DLPn and DLPnn keep higher powers, and where rfc is 4 these take the remainders in correction.
+  ! For the matrix, map=.true.: the fits are those of qa_build_fit_map_r64, and density i of uc is 1 at one node.
+  subroutine qa_translate_edge_integrand_r64(ikernel,ref,device,npatches,local_start,m,tx,group,frame,qhat,nr,edge,deriv,nd,nf, &
+      fit,rfc,troot,weff1,weff3,weff5,correction,omega,nc,uc,info,tnx,map)
+    use iso_c_binding, only: c_int
+    use linepot_lap3d_edge_weights_mod, only: linepot_lap3ddlp_line_weights_r64, linepot_lap3ddlpnn_edge_weights_r64, &
+         linepot8_lap3ddlpn_edge_weights_r64, linepot_sto3ddlp_edge_weights_r64, linepot_sto3dslpn_edge_weights_r64, &
+         linepot_sto3ddlpn_edge_weights_r64
+    integer, intent(in) :: ikernel
+    type(qa_tables), intent(in) :: ref
+    integer, intent(in) :: device,npatches
+    integer(int64), intent(in) :: local_start(npatches+1),m   ! targets local_start(p) to local_start(p+1)-1 of patch p
+    real(real64), intent(in) :: tx(3,m)
+    integer, intent(in) :: group(m)                          ! 3 near the patch, 4 on it, the others are done
+    real(real64), intent(in) :: frame(13,npatches),qhat(3,npatches)
+    integer, intent(in) :: nr
+    real(real64), intent(in) :: edge(3,nr,3,npatches),deriv(3,nr,3,npatches)
+    integer, intent(in) :: nd,nf
+    real(real64), intent(in), target :: fit(merge(ref%nmap(ikernel),ref%nfit(ikernel),nf>1),npatches)
+    integer(int64), intent(in) :: rfc(3,m)
+    complex(real64), intent(in) :: troot(3,m)
+    real(real64), intent(in) :: weff1(ref%ng,3,m),weff3(ref%ng,3,m),weff5(ref%ng,3,m)
+    complex(real64), intent(in) :: correction(ref%ncorr,3,m)
+    real(real64), intent(in) :: omega(m)
+    integer, intent(in) :: nc
+    real(real64), intent(inout) :: uc(nc,nf,m)
+    integer, intent(out) :: info
+    real(real64), intent(in), optional :: tnx(3,m)
+    logical, intent(in), optional :: map
+    integer, parameter :: batch=256,batch4=64                ! targets at once, and at order 4
+    integer, parameter :: laplace(13)=[1,2,3,4,5, 1,3,2,4, 0,0,0,0]        ! 1 DLP, 2 SLPn, 3 SLP, 4 DLPn, 5 DLPnn, 0 Stokes
+    integer, parameter :: orders(13)=[0,0,0,1,2, 0,0,0,1, 1,0,1,2]         ! 1 with 1/R^3, 2 also with 1/R^5
+    real(real64), parameter :: pi=acos(-1._real64),tiny_r=1.e-60_real64
+    real(real64) :: rot(3,3),origin(3),alpha,orientation,local_edge(3,48),local_deriv(3,48)
+    real(real64), allocatable :: txc(:,:),txt(:,:),tnt(:,:)                                  ! a batch of targets
+    logical :: single,matrix
+    integer(int64) :: j,k,mt
+    integer :: e,i,l,nt,p,layer,order,most
+    real(real64) :: area(3),y(3),dy(3)
+    real(real64), allocatable :: edge_basis(:,:),line_basis(:,:,:),values(:,:)               ! order 16
+    complex(real64), allocatable :: grad(:,:,:),h(:,:)
+
+    if (device/=0) then                                      ! the GPU. No code yet: order 4, and the matrix
+      info=-3
+      if (.not.present(map)) info=qa8_gpu_translate_edge_integrand_r64(ikernel,ref%nv,npatches,m,local_start,tx,group,frame,fit,rfc, &
+          omega,uc,tnx,ref%gpu,troot,weff1,weff3)
+      return
+    end if
+    info=0
+    layer=laplace(ikernel); order=orders(ikernel)
+    single=any(ikernel==[2,3,7,8,11,12])                     ! the single layers, which do not turn with the normals
+    matrix=present(map)
+    ! The targets of a batch. Order 16 of Laplace takes all near targets of a patch at once.
+    most=batch
+    if (ref%nv==136.and.ikernel==11) most=120
+    if (ref%nv==10) most=batch4
+    most=int(min(m,int(most,int64)))
+    if (ref%nv==136.and.ikernel<6.and.nf==1) then
+      do p=1,npatches
+        most=max(most,count(group(local_start(p):local_start(p+1)-1)>=3))
+      end do
+    end if
+    allocate(txc(3,most+1),txt(3,most),tnt(3,most+1))
+    do p=1,npatches
+      rot(:,1)=frame(1:3,p); rot(:,2)=frame(4:6,p); rot(:,3)=frame(7:9,p); origin=frame(10:12,p); alpha=frame(13,p)
+      ! The area vector int y x dy/2 of the closed edge, times 2, tells on which side of the patch the normals are.
+      area=0
+      do e=1,3
+        do i=1,size(ref%tgl)
+          y=edge(:,ref%swap+i,e,p)-edge(:,ref%swap+1,1,p)
+          dy=deriv(:,ref%swap+i,e,p)
+          area=area+ref%wgl(i)*[y(2)*dy(3)-y(3)*dy(2),y(3)*dy(1)-y(1)*dy(3),y(1)*dy(2)-y(2)*dy(1)]
+        end do
+      end do
+      orientation=sign(1._real64,dot_product(area,qhat(:,p)))
+      do e=1,3
+        do i=1,ref%nroot
+          y=edge(:,i,e,p)-origin; dy=deriv(:,i,e,p)
+          local_edge(:,(e-1)*ref%nroot+i)=alpha*(rot(:,1)*y(1)+rot(:,2)*y(2)+rot(:,3)*y(3))
+          local_deriv(:,(e-1)*ref%nroot+i)=alpha*(rot(:,1)*dy(1)+rot(:,2)*dy(2)+rot(:,3)*dy(3))
+        end do
+      end do
+      j=local_start(p); k=j                                  ! k: where the next near target goes
+      do
+        nt=0
+        do while (j<local_start(p+1).and.nt<most)
+          txc(:,nt+1)=tx(:,j)                                ! it stays if it is near
+          if (ikernel>=12) tnt(:,nt+1)=tnx(:,j)
+          nt=nt+merge(1,0,group(j)>=3)
+          j=j+1
+        end do
+        if (nt==0) exit
+        do i=1,nt
+          y=txc(:,i)-origin
+          txt(:,i)=alpha*(rot(:,1)*y(1)+rot(:,2)*y(2)+rot(:,3)*y(3))
+        end do
+        if (ikernel>=12) then
+          do i=1,nt
+            y=tnt(:,i)
+            tnt(:,i)=rot(:,1)*y(1)+rot(:,2)*y(2)+rot(:,3)*y(3)
+          end do
+        end if
+        mt=nt
+        associate(rfc=>rfc(:,k:k+nt-1),troot=>troot(:,k:k+nt-1),weff1=>weff1(:,:,k:k+nt-1),weff3=>weff3(:,:,k:k+nt-1), &
+            weff5=>weff5(:,:,k:k+nt-1),correction=>correction(:,:,k:k+nt-1),omega=>omega(k:k+nt-1),uc=>uc(:,:,k:k+nt-1), &
+            edge=>edge(:,:,:,p),deriv=>deriv(:,:,:,p))
+        select case (ref%nv)
+        case (136)
+          if (k==local_start(p)) then
+            ! The harmonics' gradients at the edge nodes, and for Helmholtz the harmonics and their slopes along the edge.
+            if (.not.allocated(edge_basis)) allocate(edge_basis(48,edge_width),grad(3,ncoeff,48),h(nmodes,48),values(48, &
+                 value_width))
+            call qa_lap3ddlp_build_edge_gradients_r64(48_int64,local_edge,grad)
+            call qa_lap3ddlp_pack_edge_basis_r64(48_int64,grad,edge_basis)
+            if (nf>1.or.ikernel==11) then
+              call qa_solid_harmonics_r64(48_int64,local_edge,h)
+              do l=1,nterms
+                i=l*(l+1)/2
+                values(:,i:i+l)=transpose(real(h(l*l+1:l*l+l+1,:),real64))
+                values(:,ncoeff-1+i:ncoeff-1+i+l)=transpose(aimag(h(l*l+1:l*l+l+1,:)))
+              end do
+              if (nf>1.and..not.allocated(line_basis)) allocate(line_basis(48,nmodes-1,2))
+              if (nf>1) call qa_lap3d_line_basis_r64(48_int64,local_deriv,edge_basis,values,line_basis)
+            end if
+          end if
+          ! Order 16: from w_p = weff_p R^p, R in the original lengths.
+          order16: block
+            integer, parameter :: nbd=48,n=nsource
+            real(real64) :: r,w1(16,3,nt),w3(16,3,nt),w5(16,3,nt),lambda(16),factor,gradomega(3,nt),hessomega(6,nt),d45,d67
+            real(real64) :: grad3(3*max(order,1),nt),g1(nbd,nt),gas(nt),wp(merge(nt,0,nf>1.and.layer==2),n)
+            integer(int64) :: mc
+            real(real64), allocatable :: weights(:,:,:),moments(:,:,:),chi(:,:,:),rows(:,:),p7(:,:,:)
+            logical :: swap(3,nt)
+            integer :: i,k,c
+
+            do k=1,nt
+              do e=1,3
+                do i=1,16
+                  r=max(tiny_r,norm2(edge(:,i,e)-txc(:,k)))
+                  w1(i,e,k)=weff1(i,e,k)*r
+                  if (order>0.or.ikernel==11) w3(i,e,k)=weff3(i,e,k)*r**3
+                  if (order>1) w5(i,e,k)=weff5(i,e,k)*r**5
+                end do
+              end do
+            end do
+            if (ikernel>=10) then
+              if (matrix) then
+                call qa16_sto3d_edge_translate_r64(ikernel,mt,txt,tnt,local_edge,local_deriv,edge_basis,values,ref, &
+                     fit(1,p),rfc,troot,correction,w1,w3,w5,omega,uc)
+              else
+                call qa16_sto3d_translate_edge_integrand_r64(ikernel,mt,txt,tnt,local_edge,local_deriv,edge_basis,values, &
+                     fit(1,p),ref%tgl, &
+                     ref%wgl,rfc,troot,correction,w1,w3,w5,omega,uc)
+              end if
+              if (.not.single) uc=orientation*uc
+              exit order16
+            end if
+            factor=merge(1._real64,-orientation,single)/(4*pi)
+            if (order>0) then
+              ! swap: the edges whose w1 serves every power, with the remainders in correction.
+              swap=rfc==4.and.(aimag(troot)/=0.or.(order==2.and.abs(real(troot,real64))>1))
+              lambda=sqrt((1-ref%tgl**2)*ref%wgl)*[((-1)**i,i=1,16)]
+              allocate(weights(nbd,6*order-2,nt))
+              call linepot_lap3ddlp_line_weights_r64(mt,order,txc(:,:nt),edge,local_deriv,rot,alpha,ref%tgl,lambda,swap,troot, &
+                   correction(:order,:,:),w1,w3,w5,weights,gradomega,hessomega,info)
+              if (info/=0) return
+            end if
+
+            if (ikernel<6.and.nf==1) then
+              ! One harmonic polynomial per edge node holds both line terms.
+              if (order>0) then
+                call qa_lap3ddlp_line_derivatives_r64(mt,txt,48_int64,local_edge,local_deriv,edge_basis,fit(1,p),order, &
+                     weights,omega, &
+                     gradomega,grad3,hessomega)
+                uc(:,1,:)=factor*grad3
+              else if (layer==2) then
+                call qa_lap3dslpn_line_r64(mt,txt,48_int64,local_edge,local_deriv,edge_basis,fit(1,p),w1,omega,grad3)
+                uc(:,1,:)=factor*grad3
+              else
+                if (layer==3) then
+                  call qa_lap3dsdlp_line_integrand_r64(mt,txt,48_int64,local_edge,local_deriv,edge_basis,fit(1,p),g1,gas, &
+                       fit(4*n+1,p))
+                else
+                  call qa_lap3dsdlp_line_integrand_r64(mt,txt,48_int64,local_edge,local_deriv,edge_basis,fit(1,p),g1,gas)
+                end if
+                do k=1,nt
+                  uc(1,1,k)=factor*(sum(g1(:,k)*reshape(w1(:,:,k),[nbd]))+gas(k)*omega(k))
+                end do
+              end if
+              exit order16
+            end if
+
+            ! Helmholtz and the matrix: the weights moved back to moments of the coefficients, then times the nf fits.
+            mc=nt*merge(nc,1,order>0)
+            allocate(moments(mc,n,4),rows(nc*nt,nf))
+            if (nc==4) then
+              call qa_lap3ddlp_line_derivative_moments_r64(mt,order,txt,48_int64,local_edge,local_deriv,line_basis,weights,omega, &
+                   gradomega,hessomega,moments(:3*nt,:,:),moments(3*nt+1:,:,:),apply=logical(.not.matrix,c_bool))
+            else if (order>0) then
+              call qa_lap3ddlp_line_derivative_moments_r64(mt,order,txt,48_int64,local_edge,local_deriv,line_basis,weights,omega, &
+                   gradomega,hessomega,moments)
+            else if (layer==3) then
+              allocate(chi(nt,n,4))
+              call qa_lap3dsdlp_line_moments_r64(mt,txt,48_int64,local_edge,local_deriv,line_basis,w1,omega,moments,chi, &
+                   apply=logical(.not.matrix,c_bool))
+            else
+              call qa_lap3dsdlp_line_moments_r64(mt,txt,48_int64,local_edge,local_deriv,line_basis,w1,omega,moments, &
+                   apply=logical(.not.matrix,c_bool))
+            end if
+            if (layer==2) then
+              ! The vector part of conj(W) C in seven real products, by the sums of the components of C that fit has.
+              allocate(p7(nt,nf,7))
+              do c=1,7
+                select case (c)
+                case (1); wp=moments(:,:,1)-moments(:,:,2)
+                case (2); wp=moments(:,:,1)+moments(:,:,2)
+                case (3); wp=moments(:,:,3)+moments(:,:,4)
+                case (4); wp=moments(:,:,2)+moments(:,:,4)
+                case (5); wp=moments(:,:,2)-moments(:,:,4)
+                case (6); wp=moments(:,:,1)-moments(:,:,3)
+                case (7); wp=moments(:,:,1)+moments(:,:,3)
+                end select
+                call dgemm('N','N',nt,nf,n,factor*merge(1._real64,merge(-0.5_real64,0.5_real64,c<6),c<4),wp,nt, &
+                     fit(n*nf*(c-1)+1,p),n, &
+                     0._real64,p7(1,1,c),nt)
+              end do
+              do i=1,nf
+                do k=1,nt
+                  d45=p7(k,i,4)-p7(k,i,5)
+                  d67=p7(k,i,6)-p7(k,i,7)
+                  rows(k,i)=p7(k,i,1)-(p7(k,i,4)+p7(k,i,5)+p7(k,i,6)+p7(k,i,7))
+                  rows(nt+k,i)=p7(k,i,2)+(d45+d67)
+                  rows(2*nt+k,i)=p7(k,i,3)+(d45-d67)
+                end do
+              end do
+            else if (layer==3) then
+              call dgemm('N','N',nt,nf,4*n,factor,chi,nt,fit(1,p),4*n,0._real64,rows,nt)
+              call dgemm('N','N',nt,nf,4*n,factor,moments,nt,fit(4*n*nf+1,p),4*n,1._real64,rows,nt)
+            else
+              call dgemm('N','N',nc*nt,nf,4*n,factor,moments,nc*nt,fit(1,p),4*n,0._real64,rows,nc*nt)
+            end if
+            if (matrix) call modes_to_nodes(ref,nc*nt,rows)
+            do k=1,nt
+              do i=1,nf
+                uc(:,i,k)=rows(k::nt,i)
+              end do
+            end do
+          end block order16
+        case (36)
+          ! Order 8: from the weights of 1/R^p in the frame's lengths.
+          order8: block
+            real(real64), parameter :: eye(3,3)=reshape([1,0,0,0,1,0,0,0,1],[3,3])
+            real(real64) :: w1(8,3,nt),w3(8,3,merge(nt,0,order>0)),w5(8,3,merge(nt,0,order>1)),lambda(8)
+            real(real64) :: line(24*merge(12,6,order>1)*merge(nt,0,order>0)),values(nc,nt)
+            real(real64) :: dlp(nt,merge(nf,0,nc==4))
+            real(real64), allocatable :: rows(:,:,:)
+            type(qa_sto3d_fit) :: fit8
+            type(qa_sto3d_fit_map), pointer :: map8
+            integer(int64) :: n
+            integer :: i,k
+
+            n=nf
+            if (nf>1.or.(ikernel>5.and.ikernel<10)) allocate(rows(merge(3,nc,nc==4),nt,nf))
+            w1=weff1/alpha
+            if (order>0) then
+              w3=weff3/alpha**3
+              lambda=[(sqrt((1-ref%tgl(i)**2)*ref%wgl(i))*(-1)**i,i=1,8)]
+              if (order==2) w5=weff5/alpha**5
+              if (ikernel==10) then
+                call linepot_sto3ddlp_edge_weights_r64(mt,txt,local_edge,ref%tgl,lambda,rfc,troot,correction(:1,:,:),w1,w3,line)
+              else if (ikernel==12) then
+                call linepot_sto3dslpn_edge_weights_r64(mt,txt,tnt,local_edge,ref%tgl,lambda,rfc,troot,correction(:1,:,:), &
+                     w1,w3,line)
+              else if (ikernel==13) then
+                call linepot_sto3ddlpn_edge_weights_r64(mt,txt,tnt,local_edge,ref%tgl,lambda,rfc,troot,correction,w1,w3,w5,line)
+              else if (order==2) then
+                call linepot_lap3ddlpnn_edge_weights_r64(mt,txt,local_edge,ref%tgl,lambda,rfc,troot,correction,w1,w3,w5,line)
+              else
+                call linepot8_lap3ddlpn_edge_weights_r64(mt,txt,local_edge,ref%tgl,lambda,rfc,troot,correction(:1,:,:),w1,w3,line)
+              end if
+            end if
+            select case (merge(layer,6,layer>0)+merge(6,0,allocated(rows)))       ! 6 more for nf densities
+            case (1)
+              call qa8_lap3ddlp_translate_edge_integrand_r64(mt,txt,24_int64,local_edge,local_deriv,fit(1,p),w1,omega,values)
+            case (2)
+              call qa8_lap3dslpn_translate_edge_integrand_r64(mt,txt,24_int64,local_edge,local_deriv,fit(1,p),w1,omega,values)
+            case (3)
+              call qa8_lap3dslp_translate_edge_integrand_r64(mt,txt,24_int64,local_edge,local_deriv,fit(1,p),fit(401,p), &
+                   w1,omega,values)
+            case (4)
+              call qa8_lap3ddlpn_translate_edge_integrand_r64(mt,txt,24_int64,local_edge,local_deriv,fit(1,p),w1,line,omega,values)
+            case (5)
+              call qa8_lap3ddlpnn_translate_edge_integrand_r64(mt,txt,24_int64,local_edge,local_deriv,fit(1,p),w1,line,omega,values)
+            case (7)
+              call qa8_lap3ddlp_edge_translate_r64(mt,txt,24_int64,local_edge,local_deriv,n,fit(1,p),w1,omega,rows)
+            case (9)
+              call qa8_lap3dslp_edge_translate_r64(mt,txt,24_int64,local_edge,local_deriv,n,fit(1,p),fit(400*nf+1,p),w1,omega,rows)
+            case (8)
+              call qa8_lap3dslpn_edge_translate_r64(mt,txt,24_int64,local_edge,local_deriv,n,fit(1,p),w1,omega,eye,rows)
+            case (10)
+              if (nc==4) then
+                call qa8_lap3ddlpn_edge_translate_r64(mt,txt,24_int64,local_edge,local_deriv,n,fit(1,p),w1,line,omega,eye,rows,dlp)
+              else
+                call qa8_lap3ddlpn_edge_translate_r64(mt,txt,24_int64,local_edge,local_deriv,n,fit(1,p),w1,line,omega,eye,rows)
+              end if
+            case (11)
+              call qa8_lap3ddlpnn_edge_translate_r64(mt,txt,24_int64,local_edge,local_deriv,fit(1,p),w1,line,omega,eye,rows)
+            case (12)
+              call c_f_pointer(c_loc(fit(217,p)),map8)
+              call qa8_sto3d_edge_translate_r64(int(ikernel,c_int),mt,txt,tnt,24_int64,local_edge,local_deriv,fit(1,p),fit(109,p), &
+                   ref%koorn_u,map8,w1,line,omega,eye,rows)
+            case default
+              fit8%coef=reshape(fit(:12*157,p),[12,157]); fit8%line=reshape(fit(12*157+1:,p),[36,8])
+              call qa8_sto3d_translate_edge_integrand_r64(int(ikernel,c_int),mt,txt,tnt,24_int64,local_edge,local_deriv, &
+                   fit8,w1,line,omega,values)
+            end select
+            if (allocated(rows)) then
+              if (matrix.and.layer>0) then
+                call modes_to_nodes(ref,size(rows,1)*nt,rows)
+                if (nc==4) call modes_to_nodes(ref,nt,dlp)
+              end if
+              do k=1,nt
+                do i=1,nf
+                  uc(:size(rows,1),i,k)=rows(:,k,i)
+                  if (nc==4) uc(4,i,k)=dlp(k,i)
+                end do
+              end do
+            else
+              uc(:,1,:)=values
+            end if
+            if (.not.single) uc=orientation*uc
+          end block order8
+        case default
+          ! Order 4: from the integrals of t^k over R^p in the frame's lengths where rfc is 0 to 3. The pairs with rfc=4 come one after
+          ! the other, edge by edge, with the weights w_1 = weff_1 R and only the integrals of t^k/R.
+          order4: block
+            real(real64) :: w1(5,3*batch4),moments(4+merge(8,6,ikernel==13)*order,3,nt),factor
+            real(real64) :: x(5,3),speed(5),power(4,5),r(5),w(5)
+            complex(real64) :: z(3*batch4),c(2*3*batch4)     ! c(order,l) of pair l
+            integer :: i,k,l,q,np
+
+            np=merge(8,6,ikernel==13)
+            do q=1,4
+              power(q,:)=ref%tgl**(q-1)
+            end do
+            l=0
+            do e=1,3
+              do i=1,5
+                x(i,:)=edge(:,ref%swap+i,e); speed(i)=1.e-13_real64*norm2(deriv(:,ref%swap+i,e))
+              end do
+              do k=1,nt
+                if (rfc(e,k)<4) then
+                  moments(:4,e,k)=weff1(:4,e,k)/alpha
+                  if (order>0) moments(5:4+np,e,k)=weff3(:np,e,k)/alpha**3
+                  if (order>1) moments(5+np:4+2*np,e,k)=weff5(:np,e,k)/alpha**5
+                  cycle
+                end if
+                l=l+1
+                z(l)=troot(e,k)
+                do q=1,order
+                  c(order*(l-1)+q)=correction(q,e,k)
+                end do
+                r=sqrt((x(:,1)-txc(1,k))**2+(x(:,2)-txc(2,k))**2+(x(:,3)-txc(3,k))**2)
+                w1(:,l)=weff1(:5,e,k)*(r+tiny_r)
+                w=w1(:,l)/(alpha*merge(r,speed,r>speed))    ! a target on the node counts as 1e-13 away, as its root does
+                moments(:4,e,k)=w(1)*power(:,1)+w(2)*power(:,2)+w(3)*power(:,3)+w(4)*power(:,4)+w(5)*power(:,5)
+              end do
+            end do
+            factor=1/(4*pi)
+            select case (ikernel)
+            case (1)
+              call qa4_lap3ddlp_translate_edge_integrand_r64(mt,txt,local_edge,local_deriv,nf,fit(1,p),ref%tgl,w1,omega,uc,moments)
+              factor=-factor
+            case (2)
+              call qa4_lap3dslpn_translate_edge_integrand_r64(mt,txt,local_edge,local_deriv,nf,fit(1,p),ref%tgl,w1,omega, &
+                   uc,moments)
+              factor=-factor
+            case (3,6,7)
+              call qa4_lap3dslp_translate_edge_integrand_r64(mt,txt,local_edge,local_deriv,nf,fit(1,p),ref%tgl,w1,omega, &
+                   uc,moments)
+            case (4)
+              call qa4_lap3ddlpn_translate_edge_integrand_r64(mt,txt,local_edge,local_deriv,nf,fit(1,p),ref%tgl,rfc,z,c, &
+                   w1,omega,uc,moments)
+            case (9)                                         ! the gradient, and in uc(4,:,:) the DLP itself
+              both: block
+                real(real64) :: values(3,nf,nt),dlp(nf,nt)
+
+                call qa4_lap3ddlpn_translate_edge_integrand_r64(mt,txt,local_edge,local_deriv,nf,fit(1,p),ref%tgl,rfc,z,c, &
+                     w1,omega,values,moments)
+                call qa4_lap3dslp_translate_edge_integrand_r64(mt,txt,local_edge,local_deriv,nf,fit(1,p),ref%tgl,w1,omega, &
+                     dlp,moments)
+                uc(:3,:,:)=values; uc(4,:,:)=dlp
+              end block both
+            case (5)
+              call qa4_lap3ddlpnn_translate_edge_integrand_r64(mt,txt,local_edge,local_deriv,nf,fit(1,p),ref%tgl,rfc,z,c, &
+                   w1,omega,uc,moments)
+            case (8)
+              call qa4_lap3ddlpn_translate_edge_integrand_r64(mt,txt,local_edge,local_deriv,nf,fit(1,p),ref%tgl,w1=w1,omega=omega, &
+                   grad=uc,moments=moments)
+            case default
+              if (matrix) then
+                call qa4_sto3d_edge_translate_r64(ikernel,mt,txt,tnt,fit(1,p),fit(31,p),fit(61,p),fit(91,p),local_edge, &
+                     local_deriv,ref%du,ref%dv,ref%edge_p,ref%tgl,rfc,z,order,c,w1,omega,uc,moments)
+              else
+                call qa4_sto3d_translate_edge_integrand_r64(ikernel,mt,txt,tnt,local_edge,local_deriv,1,fit(1,p),fit(301,p), &
+                     fit(445,p), &
+                     ref%tgl,rfc,z,order,c,w1,omega,uc,moments)
+              end if
+              if (ikernel==11) factor=factor/2
+            end select
+            if (.not.single) factor=orientation*factor
+            uc=factor*uc
+          end block order4
+        end select
+        end associate
+        if (info/=0) return
+        k=k+nt
+      end do
+    end do
+  end subroutine
+
+  ! Order 16 of Stokes, from the fit of qa16_sto3d_build_fit_r64: moments of the scalar DLP at each target, times its columns,
+  ! put together with x-c and the target's normal a, plus the edge terms of f, n and g with 1/R^3 and 1/R^5.
+  ! Where rfc is 4 and the root is not real, both take the weights of 1/R and the remainder at the root z, to which r, dl, f, n, g
+  ! and R^2/|t-z|^2 are interpolated one by one: the numerators have factors of r that are small only near the target.
+  subroutine qa16_sto3d_translate_edge_integrand_r64(ikernel,m,tx,tnx,sxbd,dsxbd,edge_basis,edge_values,fit,tgl,wgl, &
+       rfc,troot,correction,w1,w3,w5,omega,u)
+    integer, intent(in) :: ikernel
+    integer(int64), intent(in) :: m,rfc(3,m)
+    real(real64), intent(in) :: tx(3,m),tnx(3,m),sxbd(3,16,3),dsxbd(3,16,3),edge_basis(48,edge_width),edge_values(48,value_width)
+    real(real64), intent(in) :: fit(*),tgl(16),wgl(16),w1(16,3,m),w3(16,3,m),w5(16,3,m),omega(m)
+    complex(real64), intent(in) :: troot(3,m),correction(2,3,m)
+    real(real64), intent(out) :: u(3,m)
+    integer, parameter :: n=nsource,traces(10:13)=[3,0,6,9]  ! of f, n and g on the edges
+    real(real64), parameter :: pi=acos(-1._real64)
+    real(real64), allocatable :: moments(:,:,:),chi(:,:,:),val(:,:)
+    real(real64) :: w3t(16,3,m),f0_weights(16,3,3,m),lambda(16),dist2(16),fe(9,16,3),c(3),xc(3),a(3),line(3,m)
+    real(real64) :: r(3),dy(3),rxd(3),q(3),f(3),nn(3),g(3),ra,rr,wk
+    complex(real64) :: z,iz(16),ell(16),de(16),proj(3),rz(3),dz(3),fz(9),cz(3),qz(3),kz(3),hz,moment
+    complex(real64) :: rp(3),dp(3),fp(3),cp(3),hp,raz,fcz,eta,ngd
+    logical :: swap(3,m)
+    integer(int64) :: j
+    integer :: e,k,l,ncol,at,anchor,nt
+
+    nt=int(m)
+    ncol=merge(15,12,ikernel<=11)
+    at=4*n*ncol+merge(12*n,0,ikernel==11)
+    l=traces(ikernel)
+    fe(:l,:,:)=reshape(fit(at+1:at+l*48),[l,16,3])
+    c=fit(at+l*48+1:at+l*48+3)
+    line=0; f0_weights=0; w3t=w3
+    swap=rfc==4.and.aimag(troot)/=0
+    lambda=sqrt((1-tgl**2)*wgl)*[((-1)**k,k=1,16)]
+    do j=1,m
+      a=tnx(:,j)
+      do e=1,3
+        ! The numerator has two factors r. They vanish at a real root outside the edge, so that the weights of 1/R serve alone.
+        if (rfc(e,j)==4.and.(swap(e,j).or.abs(real(troot(e,j),real64))>1)) w3t(:,e,j)=w1(:,e,j)
+        if (.not.swap(e,j)) cycle
+        z=troot(e,j)
+        dist2=(real(z,real64)-tgl)**2+aimag(z)**2
+        iz=(conjg(z)-tgl)/dist2
+        ell=lambda*iz
+        anchor=maxloc(real(ell)**2+aimag(ell)**2,dim=1)
+        ell=ell/sum(ell)
+        rz=0; dz=0; hz=0
+        do k=1,16
+          r=sxbd(:,k,e)-tx(:,j)
+          rz=rz+ell(k)*r
+          dz=dz+ell(k)*dsxbd(:,k,e)
+          hz=hz+ell(k)*(sum(r*r)/dist2(k))
+        end do
+        ! The remainder of 1/R^3 for the fits, and for the edge terms below.
+        moment=correction(1,e,j)/(hz*sqrt(hz))/aimag(z)
+        proj=rz*(sum(rz*dz)*moment)
+        do k=1,3
+          f0_weights(:,e,k,j)=aimag(ell*proj(k))
+        end do
+        if (ikernel==11) cycle
+        fz(:l)=matmul(fe(:l,:,e),ell)
+        cz=[rz(2)*dz(3)-rz(3)*dz(2),rz(3)*dz(1)-rz(1)*dz(3),rz(1)*dz(2)-rz(2)*dz(1)]
+        select case (ikernel)
+        case (10)
+          line(:,j)=line(:,j)+aimag(sum(rz*fz(:3))*moment*cz)
+        case (12)
+          qz=[fz(5)*fz(3)-fz(6)*fz(2),fz(6)*fz(1)-fz(4)*fz(3),fz(4)*fz(2)-fz(5)*fz(1)]
+          line(:,j)=line(:,j)+aimag(sum(rz*a)*moment*(sum(qz*dz)*rz-sum(fz(4:6)*fz(:3))*cz))
+        case (13)
+          ! Also the remainder of 1/R^5, with the derivatives at z of all its factors.
+          de=ell*(sum(ell*iz)-iz)
+          de(anchor)=0
+          de(anchor)=-sum(de)
+          rp=0; dp=0; fp=0; hp=0
+          do k=1,16
+            rp=rp+de(k)*(sxbd(:,k,e)-sxbd(:,anchor,e))
+            dp=dp+de(k)*(dsxbd(:,k,e)-dsxbd(:,anchor,e))
+            fp=fp+de(k)*(fe(:3,k,e)-fe(:3,anchor,e))
+            hp=hp+de(k)*(sum((sxbd(:,k,e)-tx(:,j))**2)/dist2(k))
+          end do
+          cp=[rp(2)*dz(3)-rp(3)*dz(2),rp(3)*dz(1)-rp(1)*dz(3),rp(1)*dz(2)-rp(2)*dz(1)] &
+              +[rz(2)*dp(3)-rz(3)*dp(2),rz(3)*dp(1)-rz(1)*dp(3),rz(1)*dp(2)-rz(2)*dp(1)]
+          kz=[fz(5)*fz(9)-fz(6)*fz(8),fz(6)*fz(7)-fz(4)*fz(9),fz(4)*fz(8)-fz(5)*fz(7)]
+          ngd=sum(kz*dz)
+          qz=[dz(2)*fz(3)-dz(3)*fz(2),dz(3)*fz(1)-dz(1)*fz(3),dz(1)*fz(2)-dz(2)*fz(1)]
+          raz=sum(rz*a)
+          fcz=sum(fz(:3)*cz)
+          kz=raz*qz+sum(a*qz)*rz-sum(a*cz)*fz(:3)-sum(a*fz(:3))*cz &
+              -2*raz*(ngd*rz-sum(fz(4:6)*fz(7:9))*cz)
+          eta=correction(1,e,j)/cmplx(0,2*aimag(z),real64)
+          line(:,j)=line(:,j)+aimag(moment*aimag(z)*kz &
+              -6/(hz*hz*sqrt(hz))*((correction(2,e,j)-aimag(eta)/aimag(z))*raz*fcz*rz &
+              +eta*(sum(rp*a)*fcz*rz+raz*(sum(fp*cz)+sum(fz(:3)*cp))*rz+raz*fcz*rp-2.5_real64*hp/hz*raz*fcz*rz)))/aimag(z)
+        end select
+      end do
+    end do
+
+    allocate(moments(m,n,4),val(m,ncol))
+    if (ikernel==11) then
+      allocate(chi(m,n,4))
+      call qa16_lap3dslp_edge_translate_r64(m,tx,48_int64,sxbd,dsxbd,edge_basis,edge_values,w1,w3t,omega,moments,chi,f0_weights, &
+           apply=.true._c_bool)
+    else
+      call qa16_lap3ddlp_edge_translate_r64(m,tx,48_int64,sxbd,dsxbd,edge_basis,w1,w3t,omega,moments,f0_weights,apply=.true._c_bool)
+    end if
+    call dgemm('N','N',nt,ncol,4*n,1._real64,moments,nt,fit,4*n,0._real64,val,nt)
+    if (ikernel==11) call dgemm('N','N',nt,3,4*n,1._real64,chi,nt,fit(4*n*ncol+1),4*n,1._real64,val(1,13),nt)
+
+    do j=1,m
+      a=tnx(:,j)
+      xc=tx(:,j)-c
+      if (ikernel<=11) then
+        u(:,j)=val(j,10:12)-xc(1)*val(j,1:3)-xc(2)*val(j,4:6)-xc(3)*val(j,7:9)+val(j,13:15)
+        u(:,j)=merge(-u(:,j)/(4*pi),u(:,j)/(8*pi),ikernel==10)
+        if (ikernel==11) cycle
+      else
+        u(:,j)=(a(1)*val(j,4:6)+a(2)*val(j,7:9)+a(3)*val(j,10:12)-merge(2,1,ikernel==13)*dot_product(a,xc)*val(j,1:3))/(4*pi)
+      end if
+      ! The edge terms, with r = y-x.
+      do e=1,3
+        do k=1,16
+          r=sxbd(:,k,e)-tx(:,j)
+          dy=dsxbd(:,k,e)
+          f=fe(:3,k,e)
+          rr=sqrt(sum(r*r))
+          rxd=[r(2)*dy(3)-r(3)*dy(2),r(3)*dy(1)-r(1)*dy(3),r(1)*dy(2)-r(2)*dy(1)]
+          if (ikernel==10) then
+            line(:,j)=line(:,j)+dot_product(r,f)*w3t(k,e,j)/rr**3*rxd
+            cycle
+          end if
+          nn=fe(4:6,k,e)
+          ra=dot_product(r,a)
+          if (ikernel==12) then
+            line(:,j)=line(:,j)+ra*w3t(k,e,j)/rr**3*(((nn(2)*f(3)-nn(3)*f(2))*dy(1)+(nn(3)*f(1)-nn(1)*f(3))*dy(2) &
+                +(nn(1)*f(2)-nn(2)*f(1))*dy(3))*r-dot_product(nn,f)*rxd)
+            cycle
+          end if
+          g=fe(7:9,k,e)
+          q=[dy(2)*f(3)-dy(3)*f(2),dy(3)*f(1)-dy(1)*f(3),dy(1)*f(2)-dy(2)*f(1)]
+          wk=merge(w1(k,e,j),w3(k,e,j),swap(e,j))/rr**3
+          line(:,j)=line(:,j)+(ra*q+dot_product(a,q)*r-dot_product(a,rxd)*f-dot_product(a,f)*rxd &
+              -2*ra*(((nn(2)*g(3)-nn(3)*g(2))*dy(1)+(nn(3)*g(1)-nn(1)*g(3))*dy(2)+(nn(1)*g(2)-nn(2)*g(1))*dy(3))*r &
+              -dot_product(nn,g)*rxd))*wk &
+              -(6*ra*dot_product(f,rxd)*merge(w1(k,e,j),w5(k,e,j),swap(e,j))/rr**5)*r
+        end do
+      end do
+      u(:,j)=u(:,j)+merge(1,-1,ikernel==13)*line(:,j)/(4*pi)
+    end do
+  end subroutine
+
+  ! Orders 16 and 8: rows for the Koornwinder modes, the even ones first, become rows for the density at each node.
+  subroutine modes_to_nodes(ref,nrow,rows)
+    type(qa_tables), intent(in) :: ref
+    integer, intent(in) :: nrow
+    real(real64), intent(inout) :: rows(nrow,ref%nv)
+    real(real64), allocatable :: half(:,:)
+    integer :: j,neven,nodd
+    neven=size(ref%koorn_u_even,1); nodd=size(ref%koorn_u_odd,1)
+    allocate(half(nrow,ref%nv))
+    if (ref%nv==136) then
+      call dgemm('N','N',nrow,neven,neven,1._real64,rows,nrow,ref%koorn_u_even,neven,0._real64,half,nrow)
+      call dgemm('N','N',nrow,nodd,nodd,1._real64,rows(1,neven+1),nrow,ref%koorn_u_odd,nodd,0._real64,half(1,neven+1),nrow)
+    else
+      call qa_gemm(nrow,neven,neven,rows,nrow,ref%koorn_u_even,neven,half,nrow)
+      call qa_gemm(nrow,nodd,nodd,rows(:,neven+1:),nrow,ref%koorn_u_odd,nodd,half(:,neven+1:),nrow)
+    end if
+    do j=1,neven
+      if (j>nodd) then
+        rows(:,ref%koorn_pair_a(j))=half(:,j)
+      else
+        rows(:,ref%koorn_pair_a(j))=half(:,j)+half(:,neven+j)
+        rows(:,ref%koorn_pair_b(j))=half(:,j)-half(:,neven+j)
+      end if
+    end do
+  end subroutine
+
+  ! The same for the matrix, from the fits of qa16_sto3d_build_fit_map_r64: u(:,:,j) are the 3 x 3 blocks of the 136 nodes at
+  ! target j. With K e_b = Im(conj(M) C [0,e_b]) at node y, r = y-x and a = tnx,
+  !   SLP    2 u = S I + grad S r^T
+  !   DLP    -u = sym(K grad_s f r^T) + (scalar part of K) I + edges
+  !   SLPn   u = K W[f] (a.r) + K (a.f n + n.f a - 2 (a.n)(n.f) n) + (a.K n) f + edges
+  !   DLPn   u = 2 K W[g] (a.r) + K ((a.g - 4 (a.n)(n.g)) n + 2 (n.g) a) + (a.K n) g - a_m K grad_s f_m - e_i (a.K grad_s f_i) + edges
+  ! before 1/(4 pi). The edges have 1/R^3, the DLPn's also 1/R^5, with the remainders at the root of
+  ! qa16_sto3d_translate_edge_integrand_r64 where rfc is 4.
+  subroutine qa16_sto3d_edge_translate_r64(ikernel,m,tx,tnx,sxbd,dsxbd,edge_basis,edge_values,ref,fit, &
+       rfc,troot,correction,w1,w3,w5,omega,u)
+    integer, intent(in) :: ikernel
+    integer(int64), intent(in) :: m,rfc(3,m)
+    real(real64), intent(in) :: tx(3,m),tnx(3,m),sxbd(3,16,3),dsxbd(3,16,3),edge_basis(48,edge_width),edge_values(48,value_width)
+    type(qa_tables), intent(in) :: ref
+    real(real64), intent(in), target :: fit(ref%nmap(ikernel))
+    complex(real64), intent(in) :: troot(3,m),correction(2,3,m)
+    real(real64), intent(in) :: w1(16,3,m),w3(16,3,m),w5(16,3,m),omega(m)
+    real(real64), intent(out) :: u(3,3,nsource,m)
+    integer, parameter :: n=nsource,nn=n*n,pair(8)=[1,2,3,4,2,4,1,3],ix(6)=[1,1,1,2,2,3],iy(6)=[1,2,3,2,3,3]
+    real(real64), parameter :: pi=acos(-1._real64)
+    real(real64), pointer, contiguous :: qp(:,:,:),sx(:,:),snx(:,:),g(:,:,:,:)
+    real(real64), allocatable :: moments(:,:,:),chi(:,:,:),fields(:,:,:),K(:,:,:),H(:,:,:,:),op(:,:),rows(:,:),pot(:,:)
+    real(real64), allocatable :: w3t(:,:,:),f0_weights(:,:,:,:),edge_f(:,:,:),hgrad(:,:,:),wg(:,:,:,:)
+    complex(real64), allocatable :: root_ell(:,:,:),root_de(:,:,:),root_edge(:,:,:),root_f(:,:,:,:),root_fp(:,:,:,:)
+    real(real64) :: lambda(16),dist2(16),r(3),dy(3),rxd(3),a(3),v(3),kn(3),ka(3),hm(3,3),b(3,3),r2,s3,s5,ra,q,f,s45,d45,s67,d67
+    complex(real64) :: z,iz(16),ell(16),de(16),rz(3),dz(3),cz(3),proj(3),hz,moment,rp(3),dp(3),cp(3),hp,raz,eta,m5
+    logical :: swap(3,m)
+    integer(int64) :: j
+    integer :: anchor,at,c,e,i,im,ip,l,nt,p,row
+
+    nt=int(m)
+    l=ref%nmap(ikernel)
+    qp(1:n,1:n,1:8)=>fit(:8*nn); sx(1:3,1:n)=>fit(l-6*n+1:l-3*n); snx(1:3,1:n)=>fit(l-3*n+1:l)
+    allocate(w3t(16,3,m),f0_weights(16,3,3,m),root_ell(16,3,m),root_edge(6,3,m))
+    if (ikernel==13) allocate(root_de(16,3,m),root_f(3,3,3,m),root_fp(3,3,3,m))
+    f0_weights=0; w3t=w3
+    swap=rfc==4.and.aimag(troot)/=0
+    lambda=sqrt((1-ref%tgl**2)*ref%wgl)*[((-1)**i,i=1,16)]
+    do j=1,m
+      a=0; if (ikernel>=12) a=tnx(:,j)
+      do e=1,3
+        if (rfc(e,j)==4.and.(swap(e,j).or.abs(real(troot(e,j),real64))>1)) w3t(:,e,j)=w1(:,e,j)
+        if (.not.swap(e,j)) cycle
+        z=troot(e,j)
+        dist2=(real(z,real64)-ref%tgl)**2+aimag(z)**2
+        iz=(conjg(z)-ref%tgl)/dist2
+        ell=lambda*iz
+        anchor=maxloc(real(ell)**2+aimag(ell)**2,dim=1)
+        ell=ell/sum(ell)
+        rz=0; dz=0; hz=0
+        do i=1,16
+          r=sxbd(:,i,e)-tx(:,j)
+          rz=rz+ell(i)*r
+          dz=dz+ell(i)*dsxbd(:,i,e)
+          hz=hz+ell(i)*(sum(r*r)/dist2(i))
+        end do
+        moment=correction(1,e,j)/(hz*sqrt(hz))/aimag(z)
+        proj=rz*(sum(rz*dz)*moment)
+        do i=1,3
+          f0_weights(:,e,i,j)=aimag(ell*proj(i))
+        end do
+        if (ikernel==11) cycle
+        root_ell(:,e,j)=ell
+        cz=[rz(2)*dz(3)-rz(3)*dz(2),rz(3)*dz(1)-rz(1)*dz(3),rz(1)*dz(2)-rz(2)*dz(1)]
+        if (ikernel==10) then
+          root_edge(:,e,j)=0.5_real64*moment*(rz(ix)*cz(iy)+rz(iy)*cz(ix))
+          cycle
+        end if
+        raz=sum(rz*a)
+        root_edge(:,e,j)=raz*moment*[cz,-rz]
+        if (ikernel==12) cycle
+        ! The remainders of both powers as linear maps of f(z) and f'(z).
+        de=ell*(sum(ell*iz)-iz)
+        de(anchor)=0
+        de(anchor)=-sum(de)
+        rp=0; dp=0; hp=0
+        do i=1,16
+          rp=rp+de(i)*(sxbd(:,i,e)-sxbd(:,anchor,e))
+          dp=dp+de(i)*(dsxbd(:,i,e)-dsxbd(:,anchor,e))
+          hp=hp+de(i)*(sum((sxbd(:,i,e)-tx(:,j))**2)/dist2(i))
+        end do
+        cp=[rp(2)*dz(3)-rp(3)*dz(2),rp(3)*dz(1)-rp(1)*dz(3),rp(1)*dz(2)-rp(2)*dz(1)] &
+            +[rz(2)*dp(3)-rz(3)*dp(2),rz(3)*dp(1)-rz(1)*dp(3),rz(1)*dp(2)-rz(2)*dp(1)]
+        m5=-6/(hz*hz*sqrt(hz)*aimag(z))
+        eta=correction(1,e,j)/cmplx(0,2*aimag(z),real64)
+        proj=m5*((((correction(2,e,j)-aimag(eta)/aimag(z))-2.5_real64*eta*hp/hz)*raz+eta*sum(rp*a))*rz+eta*raz*rp)
+        do i=1,3
+          ip=mod(i,3)+1; im=mod(i+1,3)+1
+          root_f(:,i,e,j)=proj*cz(i)+m5*eta*raz*cp(i)*rz+moment*((a(ip)*dz(im)-a(im)*dz(ip))*rz-a(i)*cz)
+          root_f(ip,i,e,j)=root_f(ip,i,e,j)+moment*raz*dz(im)
+          root_f(im,i,e,j)=root_f(im,i,e,j)-moment*raz*dz(ip)
+          root_f(i,i,e,j)=root_f(i,i,e,j)-moment*sum(a*cz)
+          root_fp(:,i,e,j)=m5*eta*raz*cz(i)*rz
+        end do
+        root_de(:,e,j)=de
+      end do
+    end do
+
+    ! K(:,:,1) is the scalar part of conj(M) C at the nodes, K(:,:,2:4) the vector part.
+    allocate(moments(m,n,4),fields(m,n,10),K(m,n,4))
+    if (ikernel==11) then
+      allocate(chi(m,n,4),pot(m,n))
+      call qa16_lap3dslp_edge_translate_r64(m,tx,48_int64,sxbd,dsxbd,edge_basis,edge_values,w1,w3t,omega,moments,chi,f0_weights)
+      call dgemm('N','N',nt,n,4*n,1._real64,chi,nt,fit(8*nn+1),4*n,0._real64,pot,nt)
+      call dgemm('N','N',nt,n,4*n,1._real64,moments,nt,fit(12*nn+1),4*n,1._real64,pot,nt)
+      call modes_to_nodes(ref,nt,pot)
+    else
+      call qa16_lap3ddlp_edge_translate_r64(m,tx,48_int64,sxbd,dsxbd,edge_basis,w1,w3t,omega,moments,f0_weights)
+    end if
+    do i=1,8,2
+      call qa_pack_pair(nt,n,nt,nt,moments(:,:,pair(i)),moments(:,:,pair(i+1)),fields(:,:,9),fields(:,:,10))
+      call dgemm('N','N',nt,n,n,1._real64,fields(1,1,9),nt,qp(:,:,i),n,0._real64,fields(1,1,i),nt)
+      call dgemm('N','N',nt,n,n,1._real64,fields(1,1,10),nt,qp(:,:,i+1),n,0._real64,fields(1,1,i+1),nt)
+    end do
+    do p=1,n
+      do j=1,m
+        s45=0.5_real64*(fields(j,p,5)+fields(j,p,6)); d45=0.5_real64*(fields(j,p,5)-fields(j,p,6))
+        s67=0.5_real64*(fields(j,p,7)+fields(j,p,8)); d67=0.5_real64*(fields(j,p,7)-fields(j,p,8))
+        K(j,p,1)=fields(j,p,4)+s45+s67
+        K(j,p,2)=fields(j,p,2)+s45-s67
+        K(j,p,3)=fields(j,p,1)-d45-d67
+        K(j,p,4)=fields(j,p,3)-d45+d67
+      end do
+    end do
+    do i=1,4
+      call modes_to_nodes(ref,nt,K(1,1,i))
+    end do
+    if (ikernel==11) then
+      do j=1,m
+        do p=1,n
+          do i=1,3
+            u(:,i,p,j)=K(j,p,2:4)*(sx(i,p)-tx(i,j))/(8*pi)
+            u(i,i,p,j)=u(i,i,p,j)+pot(j,p)/(8*pi)
+          end do
+        end do
+      end do
+      return
+    end if
+    deallocate(moments,fields)
+
+    if (ikernel==10) then
+      ! xx, xy, xz, yy, yz, zz of the symmetric part.
+      allocate(H(6,m,3,n),rows(6*nt,n),op(6*nt,16))
+      do p=1,n
+        do j=1,m
+          v=K(j,p,2:4); r=sx(:,p)-tx(:,j)
+          hm=reshape([K(j,p,1),v(3),-v(2), -v(3),K(j,p,1),v(1), v(2),-v(1),K(j,p,1)],[3,3])
+          do i=1,3
+            H(:,j,i,p)=0.5_real64*(hm(ix,i)*r(iy)+hm(iy,i)*r(ix))
+          end do
+        end do
+      end do
+      call dgemm('N','N',6*nt,n,3*n,1._real64,H,6*nt,fit(8*nn+1),3*n,0._real64,rows,6*nt)
+      do e=1,3
+        do i=1,16
+          dy=dsxbd(:,i,e)
+          do j=1,m
+            r=sxbd(:,i,e)-tx(:,j)
+            rxd=[r(2)*dy(3)-r(3)*dy(2),r(3)*dy(1)-r(1)*dy(3),r(1)*dy(2)-r(2)*dy(1)]*(w3t(i,e,j)/sqrt(sum(r*r))**3)
+            row=6*int(j)-6
+            op(row+1:row+6,i)=0.5_real64*(r(ix)*rxd(iy)+r(iy)*rxd(ix))
+            if (swap(e,j)) op(row+1:row+6,i)=op(row+1:row+6,i)+aimag(root_ell(i,e,j)*root_edge(:,e,j))
+          end do
+        end do
+        call dgemm('N','N',6*nt,n,16,1._real64,op,6*nt,fit(11*nn+16*(e-1)+1),48,1._real64,rows,6*nt)
+      end do
+      call modes_to_nodes(ref,6*nt,rows)
+      do j=1,m
+        do p=1,n
+          do c=1,6
+            f=-rows(6*(j-1)+c,p)/(4*pi)
+            if (ix(c)==iy(c)) f=f-K(j,p,1)/(4*pi)
+            u(ix(c),iy(c),p,j)=f; u(iy(c),ix(c),p,j)=f
+          end do
+        end do
+      end do
+      return
+    end if
+
+    ! The tractions: rows(:,:) are blocks (3,m) for each direction of each mode, or for the DLPn of each node.
+    allocate(H(3,m,3,n),rows(9*nt,n),op(3*nt,32))
+    if (ikernel==13) then
+      g(1:3,1:n,1:3,1:n)=>fit(17*nn+1:26*nn)
+      at=26*nn+288*n                                         ! grad_s f, and 3*nn later f on the edges
+      allocate(hgrad(3,m,n),wg(3,m,3,n),edge_f(3*nt,16,3))
+    end if
+    do p=1,n
+      do j=1,m
+        v=K(j,p,2:4)
+        H(:,j,1,p)=[K(j,p,1),v(3),-v(2)]; H(:,j,2,p)=[-v(3),K(j,p,1),v(1)]; H(:,j,3,p)=[v(2),-v(1),K(j,p,1)]
+      end do
+    end do
+    if (ikernel==13) call dgemm('N','N',3*nt,n,3*n,1._real64,H,3*nt,fit(at+1),3*n,0._real64,hgrad,3*nt)
+    do p=1,n
+      do j=1,m
+        a=tnx(:,j)
+        if (ikernel==13) then
+          kn=matmul(H(:,j,:,p),snx(:,p)); ka=2*matmul(H(:,j,:,p),a)
+          do i=1,3
+            wg(:,j,i,p)=kn*(a(i)-4*dot_product(a,snx(:,p))*snx(i,p))+ka*snx(i,p)
+            wg(i,j,i,p)=wg(i,j,i,p)+dot_product(a,kn)
+          end do
+        end if
+        H(:,j,:,p)=(merge(2,1,ikernel==13)*dot_product(a,sx(:,p)-tx(:,j)))*H(:,j,:,p)
+      end do
+    end do
+    call dgemm('N','N',3*nt,3*n,3*n,1._real64,H,3*nt,fit(8*nn+1),3*n,0._real64,rows,3*nt)
+    if (ikernel==13) call dgemm('N','N',3*nt,3*n,3*n,1._real64,wg,3*nt,g,3*n,1._real64,rows,3*nt)
+    do e=1,3
+      do i=1,16
+        dy=dsxbd(:,i,e)
+        do j=1,m
+          a=tnx(:,j)
+          r=sxbd(:,i,e)-tx(:,j)
+          r2=sum(r*r)
+          ra=dot_product(r,a)
+          rxd=[r(2)*dy(3)-r(3)*dy(2),r(3)*dy(1)-r(1)*dy(3),r(1)*dy(2)-r(2)*dy(1)]
+          row=3*int(j)-3
+          s3=merge(w1(i,e,j),merge(w3t(i,e,j),w3(i,e,j),ikernel==12),swap(e,j))/(r2*sqrt(r2))
+          f=merge(2,1,ikernel==13)*ra*s3
+          op(row+1:row+3,2*i-1)=f*rxd; op(row+1:row+3,2*i)=-f*r
+          if (swap(e,j)) then
+            f=merge(2,1,ikernel==13)
+            op(row+1:row+3,2*i-1)=op(row+1:row+3,2*i-1)+f*aimag(root_ell(i,e,j)*root_edge(:3,e,j))
+            op(row+1:row+3,2*i)=op(row+1:row+3,2*i)+f*aimag(root_ell(i,e,j)*root_edge(4:,e,j))
+          end if
+          if (ikernel==12) cycle
+          s5=-6*merge(w1(i,e,j),w5(i,e,j),swap(e,j))/(r2*r2*sqrt(r2))
+          q=dot_product(a,rxd)
+          do l=1,3
+            ip=mod(l,3)+1; im=mod(l+1,3)+1
+            v=(s3*(a(ip)*dy(im)-a(im)*dy(ip))+s5*ra*rxd(l))*r-s3*a(l)*rxd
+            v(ip)=v(ip)+s3*ra*dy(im)
+            v(im)=v(im)-s3*ra*dy(ip)
+            v(l)=v(l)-s3*q
+            if (swap(e,j)) v=v+aimag(root_ell(i,e,j)*root_f(:,l,e,j)+root_de(i,e,j)*root_fp(:,l,e,j))
+            edge_f(row+1:row+3,i,l)=v
+          end do
+        end do
+      end do
+      call dgemm('N','N',3*nt,3*n,32,1._real64,op,3*nt,fit(merge(17,26,ikernel==12)*nn+32*(e-1)+1),96,1._real64,rows,3*nt)
+      if (ikernel==12) cycle
+      do l=1,3
+        call dgemm('N','N',3*nt,n,16,1._real64,edge_f(1,1,l),3*nt,fit(at+3*nn+16*(e-1)+1),48,1._real64,rows(3*nt*(l-1)+1,1),9*nt)
+      end do
+    end do
+    if (ikernel==12) call modes_to_nodes(ref,9*nt,rows)
+    do j=1,m
+      a=tnx(:,j)
+      do p=1,n
+        do i=1,3
+          row=3*((i-1)*nt+int(j)-1)
+          b(:,i)=rows(row+1:row+3,p)
+        end do
+        if (ikernel==13) then
+          v=hgrad(:,j,p)
+          do i=1,3
+            b(:,i)=b(:,i)-a(i)*v
+            b(i,i)=b(i,i)-dot_product(a,v)
+          end do
+        else
+          v=K(j,p,2:4)
+          kn=K(j,p,1)*snx(:,p)+[v(2)*snx(3,p)-v(3)*snx(2,p),v(3)*snx(1,p)-v(1)*snx(3,p),v(1)*snx(2,p)-v(2)*snx(1,p)]
+          ka=K(j,p,1)*a+[v(2)*a(3)-v(3)*a(2),v(3)*a(1)-v(1)*a(3),v(1)*a(2)-v(2)*a(1)]
+          do i=1,3
+            b(:,i)=b(:,i)+kn*(a(i)-2*dot_product(a,snx(:,p))*snx(i,p))+ka*snx(i,p)
+            b(i,i)=b(i,i)+dot_product(a,kn)
+          end do
+        end if
+        u(:,:,p,j)=b/(4*pi)
+      end do
+    end do
+  end subroutine
+
+  ! Step 7 of the matrix: the same as rows. Column k of near is target k's block, its components for one density after the other,
+  ! which are 1 at one node, and for Stokes in one direction.
+  subroutine qa_edge_translate_r64(ikernel,ref,device,npatches,local_start,m,tx,group,frame,qhat,nr,edge,deriv,nin, &
+      fit,rfc,troot,weff1,weff3,weff5,correction,omega,nc,near,info,tnx)
+    integer, intent(in) :: ikernel
+    type(qa_tables), intent(in) :: ref
+    integer, intent(in) :: device,npatches
+    integer(int64), intent(in) :: local_start(npatches+1),m   ! targets local_start(p) to local_start(p+1)-1 of patch p
+    real(real64), intent(in) :: tx(3,m)
+    integer, intent(in) :: group(m)                          ! 3 near the patch, 4 on it, the others are done
+    real(real64), intent(in) :: frame(13,npatches),qhat(3,npatches)
+    integer, intent(in) :: nr
+    real(real64), intent(in) :: edge(3,nr,3,npatches),deriv(3,nr,3,npatches)
+    integer, intent(in) :: nin
+    real(real64), intent(in) :: fit(ref%nmap(ikernel),npatches)
+    integer(int64), intent(in) :: rfc(3,m)
+    complex(real64), intent(in) :: troot(3,m)
+    real(real64), intent(in) :: weff1(ref%ng,3,m),weff3(ref%ng,3,m),weff5(ref%ng,3,m)
+    complex(real64), intent(in) :: correction(ref%ncorr,3,m)
+    real(real64), intent(in) :: omega(m)
+    integer, intent(in) :: nc
+    real(real64), intent(inout) :: near(nc*ref%nd(ikernel)*ref%nv,m)
+    integer, intent(out) :: info
+    real(real64), intent(in), optional :: tnx(3,m)
+    call qa_translate_edge_integrand_r64(ikernel,ref,device,npatches,local_start,m,tx,group,frame,qhat,nr,edge,deriv, &
+         ref%nd(ikernel),ref%nd(ikernel)*ref%nv,fit,rfc,troot,weff1,weff3,weff5,correction,omega,nc,near,info,tnx,map=.true.)
+  end subroutine
 end module

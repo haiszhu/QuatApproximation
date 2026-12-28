@@ -115,6 +115,12 @@ cudaError_t qa16_cuda_lap3dslpn_fit_r32(int count, const float *grad, const floa
 cudaError_t qa16_cuda_lap3ddlp_fit_r64(int count, const double *grad, const double *sigma,
     const double *lu, const int *pivots, const int *info, double *a, cudaStream_t stream);
 
+/* The fits of 136 densities values(136,136), one a column and the same for every patch, without refinement as on the CPU: for
+ * the rows of a matrix. kind is QA16_FIT_SCALAR as for the DLP, _NORMAL as for the SLPn or _SLP. The last two need normal and
+ * frame, and SLP needs fm. a(4,136,count,136), or (4,136,2,count,136) for SLP. A patch with info != 0 leaves a untouched. */
+cudaError_t qa16_cuda_polynomial_fit_r64(int count,int kind,const double *values,const double *lu,const int *pivots,const int *info,
+    const double *normal,const double *frame,const double *fm,double *a,cudaStream_t stream);
+
 /* Native FP32 scalar DLP fit. Same shapes for grad, sigma and a as FP64.
  * Use the 16-byte aligned, packed lu(4,136,136,count) device buffer from
  * qa16_cuda_quaternion_factor_f32_rows. All fit arithmetic is FP32. */

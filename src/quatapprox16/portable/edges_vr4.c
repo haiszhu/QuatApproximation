@@ -2,10 +2,10 @@
  * quatapprox.f90 runs. orders/vr4.f90 has their arguments. */
 #define DECLINE(name) int name(void) { return 1; }
 DECLINE(qa4_lap3d_build_fit)
-DECLINE(qa4_slp_edge_integration)
-DECLINE(qa4_dlpn_edge_integration)
-DECLINE(qa4_dlpnn_edge_integration)
-DECLINE(qa4_dlp_edge_integration)
-DECLINE(qa4_slpn_edge_integration)
-DECLINE(qa4_sto3d_edge_integration)
+DECLINE(qa4_lap3dslp_translate_edge_integrand)
+DECLINE(qa4_lap3ddlpn_translate_edge_integrand)
+DECLINE(qa4_lap3ddlpnn_translate_edge_integrand)
+DECLINE(qa4_lap3ddlp_translate_edge_integrand)
+DECLINE(qa4_lap3dslpn_translate_edge_integrand)
+DECLINE(qa4_sto3d_translate_edge_integrand)
 DECLINE(qa4_sto3d_edge_translate)

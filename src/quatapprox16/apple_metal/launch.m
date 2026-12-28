@@ -990,6 +990,7 @@ static int create_fused(const qa16_metal_kernels *kernels, qa16_metal_fused_plan
     static const int layout[2][3] = {{QA16_METAL_FUSED_R32}, {QA16_METAL_FUSED}};
     if (!plan) return 1;
     *plan = NULL;
+    if (order == 8 || order == 4) return 3;
     if (!kernels || patches < 0 || (order != 16 && order != 24) || (patches && !counts)) return 1;
     QA16MetalFusedPlan *p = [QA16MetalFusedPlan new];
     p->kernels = (__bridge QA16MetalKernels *)(void *)kernels;

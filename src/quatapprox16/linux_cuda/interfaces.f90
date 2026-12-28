@@ -5,7 +5,7 @@ module qa16_cuda_fit_mod
   implicit none
   private
   public :: qa16_cuda_quaternion_factor, qa16_cuda_lap3ddlp_fit_r64
-  public :: qa16_cuda_vector_fit_r64, qa16_cuda_vector_fit_many_r64
+  public :: qa16_cuda_vector_fit_r64, qa16_cuda_vector_fit_many_r64, qa16_cuda_polynomial_fit_r64
 
   public :: qa16_cuda_quaternion_factor_f32_rows, qa16_cuda_lap3ddlp_fit_r32
 
@@ -43,6 +43,11 @@ module qa16_cuda_fit_mod
       import c_int, c_ptr
       integer(c_int), value :: count,nrhs
       type(c_ptr), value :: grad,vector,lu,pivots,info,a,stream
+    end function
+    integer(c_int) function qa16_cuda_polynomial_fit_r64(count,kind,values,lu,pivots,info,normal,frame,fm,a,stream) bind(C)
+      import c_int, c_ptr
+      integer(c_int), value :: count,kind
+      type(c_ptr), value :: values,lu,pivots,info,normal,frame,fm,a,stream
     end function
     integer(c_int) function qa16_cuda_quaternion_factor_f32_rows(count,lu,pivots,info,stream) bind(C)
       import c_int, c_ptr

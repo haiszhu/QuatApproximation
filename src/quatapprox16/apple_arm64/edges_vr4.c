@@ -1022,7 +1022,7 @@ void quaternion_sum_r64(const int nf, const edge_patch_r64 *p, int n, const doub
 }
 
 /* 4 pi times the SLP of the density behind f(25,nc), nc = 1 or 10: J. */
-int qa4_slp_edge_integration(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_lap3dslp_translate_edge_integrand(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
                              const double *f, const double *tgl, const double *w1, const double *omega, int64_t nm,
                              const double *moments, double *pot)
 {
@@ -1057,7 +1057,7 @@ int qa4_slp_edge_integration(int64_t m, const double *tx, const double *sxbd, co
 
 /* The DLP's gradient (3,nc,m) and Hessian (6,nc,m) for phi = f(25,nc);
  * without correction the gradient of the SLP behind f. */
-int qa4_dlpn_edge_integration(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_lap3ddlpn_translate_edge_integrand(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
                               const double *f, const double *tgl, const int64_t *rfc, const double *troot,
                               const double *correction, const double *w1, const double *omega, const double *moments, double *grad)
 {
@@ -1071,7 +1071,7 @@ int qa4_dlpn_edge_integration(int64_t m, const double *tx, const double *sxbd, c
     return 0;
 }
 
-int qa4_dlpnn_edge_integration(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_lap3ddlpnn_translate_edge_integrand(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
                                const double *f, const double *tgl, const int64_t *rfc, const double *troot,
                                const double *correction, const double *w1, const double *omega, const double *moments, double *hess)
 {
@@ -1117,7 +1117,7 @@ void quaternion_integration_r64(const int slpn, int64_t m, const double *tx, con
     }
 }
 
-int qa4_dlp_edge_integration(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_lap3ddlp_translate_edge_integrand(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
                              const double *a, const int32_t *harmonic_index, const double *harmonic_value,
                              const int32_t *adjoint_first, const int32_t *adjoint_term, const double *adjoint_value,
                              const double *tgl, const double *w1, const double *omega, const double *moments, double *pot)
@@ -1128,7 +1128,7 @@ int qa4_dlp_edge_integration(int64_t m, const double *tx, const double *sxbd, co
     return 0;
 }
 
-int qa4_slpn_edge_integration(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_lap3dslpn_translate_edge_integrand(int64_t m, const double *tx, const double *sxbd, const double *dsxbd, int32_t nc,
                               const double *a, const int32_t *harmonic_index, const double *harmonic_value,
                               const int32_t *adjoint_first, const int32_t *adjoint_term, const double *adjoint_value,
                               const double *tgl, const double *w1, const double *omega, const double *moments, double *grad)
@@ -1494,7 +1494,7 @@ INLINE void sto3d_integration(const int ikernel, int64_t m, const double *tx, co
 }
 
 /* 8 pi times the SLP or 4 pi times the DLP, SLPn or DLPn (3,m). */
-int qa4_sto3d_edge_integration(int32_t ikernel, int64_t m, const double *tx, const double *tnx, const double *sxbd, const double *dsxbd, int32_t nc,
+int qa4_sto3d_translate_edge_integrand(int32_t ikernel, int64_t m, const double *tx, const double *tnx, const double *sxbd, const double *dsxbd, int32_t nc,
                                const double *c, const double *e, const double *v, const double *tgl, const int64_t *rfc,
                                const double *troot, const double *correction, const double *w1,
                                const double *omega, const double *moments, double *u)

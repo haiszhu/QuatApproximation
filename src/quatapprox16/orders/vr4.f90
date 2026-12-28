@@ -50,7 +50,8 @@ module qa4_kernels_mod
       real(c_double), intent(inout) :: c(*)
     end function
     ! The edge integrals of the DLP, SLPn, SLP, DLPn and DLPnn for nc = 1 or 10 densities.
-    integer(c_int) function qa4_dlp_edge_integration(m,tx,sxbd,dsxbd,nc,a,harmonic_index,harmonic_value,adjoint_first, &
+    integer(c_int) function qa4_lap3ddlp_translate_edge_integrand(m,tx,sxbd,dsxbd,nc,a, &
+         harmonic_index,harmonic_value,adjoint_first, &
          adjoint_term,adjoint_value,tgl,w1,omega,moments,pot) bind(C)
       import :: c_int, c_int32_t, c_int64_t, c_double
       integer(c_int64_t), value :: m
@@ -62,7 +63,8 @@ module qa4_kernels_mod
       real(c_double), intent(in), optional :: moments(*)
       real(c_double), intent(inout) :: pot(*)
     end function
-    integer(c_int) function qa4_slpn_edge_integration(m,tx,sxbd,dsxbd,nc,a,harmonic_index,harmonic_value,adjoint_first, &
+    integer(c_int) function qa4_lap3dslpn_translate_edge_integrand(m,tx,sxbd,dsxbd,nc,a, &
+         harmonic_index,harmonic_value,adjoint_first, &
          adjoint_term,adjoint_value,tgl,w1,omega,moments,grad) bind(C)
       import :: c_int, c_int32_t, c_int64_t, c_double
       integer(c_int64_t), value :: m
@@ -74,7 +76,7 @@ module qa4_kernels_mod
       real(c_double), intent(in), optional :: moments(*)
       real(c_double), intent(inout) :: grad(*)
     end function
-    integer(c_int) function qa4_slp_edge_integration(m,tx,sxbd,dsxbd,nc,c,tgl,w1,omega,nm,moments,pot) bind(C)
+    integer(c_int) function qa4_lap3dslp_translate_edge_integrand(m,tx,sxbd,dsxbd,nc,c,tgl,w1,omega,nm,moments,pot) bind(C)
       import :: c_int, c_int32_t, c_int64_t, c_double
       integer(c_int64_t), value :: m
       integer(c_int32_t), value :: nc
@@ -84,7 +86,8 @@ module qa4_kernels_mod
       real(c_double), intent(in), optional :: moments(*)
       real(c_double), intent(inout) :: pot(*)
     end function
-    integer(c_int) function qa4_dlpn_edge_integration(m,tx,sxbd,dsxbd,nc,c,tgl,rfc,troot,correction,w1,omega,moments,grad) bind(C)
+    integer(c_int) function qa4_lap3ddlpn_translate_edge_integrand(m,tx,sxbd,dsxbd,nc,c, &
+         tgl,rfc,troot,correction,w1,omega,moments,grad) bind(C)
       import :: c_int, c_int32_t, c_int64_t, c_double_complex, c_double
       integer(c_int64_t), value :: m
       integer(c_int32_t), value :: nc
@@ -95,7 +98,8 @@ module qa4_kernels_mod
       real(c_double), intent(in), optional :: moments(*)
       real(c_double), intent(inout) :: grad(*)
     end function
-    integer(c_int) function qa4_dlpnn_edge_integration(m,tx,sxbd,dsxbd,nc,c,tgl,rfc,troot,correction,w1,omega,moments,hess) bind(C)
+    integer(c_int) function qa4_lap3ddlpnn_translate_edge_integrand(m,tx,sxbd,dsxbd,nc,c, &
+         tgl,rfc,troot,correction,w1,omega,moments,hess) bind(C)
       import :: c_int, c_int32_t, c_int64_t, c_double_complex, c_double
       integer(c_int64_t), value :: m
       integer(c_int32_t), value :: nc
@@ -113,7 +117,7 @@ module qa4_kernels_mod
       real(c_double), intent(in) :: sx(*), snx(*), rts(*), rps(*), sxbd(*), dsxbd(*), du(*), dv(*), edge_p(*), f(*)
       real(c_double), intent(inout) :: c(*), e(*), v(*)
     end function
-    integer(c_int) function qa4_sto3d_edge_integration(ikernel,m,tx,tnx,sxbd,dsxbd,nc,c,e,v,tgl,rfc,troot,correction,w1, &
+    integer(c_int) function qa4_sto3d_translate_edge_integrand(ikernel,m,tx,tnx,sxbd,dsxbd,nc,c,e,v,tgl,rfc,troot,correction,w1, &
          omega,moments,u) bind(C)
       import :: c_int, c_int32_t, c_int64_t, c_double_complex, c_double
       integer(c_int32_t), value :: ikernel, nc
@@ -1130,7 +1134,7 @@ end module
 
 ! ======== Stokes ========
 
-! The steps of qa_sto3d_build_fit_r64 and qa_sto3d_edge_integration_r64 at order 4.
+! The steps of qa_sto3d_build_fit_r64 and qa_sto3d_translate_edge_integrand_r64 at order 4.
 module qa4_sto3d_mod
   use, intrinsic :: iso_fortran_env, only: real64, int64, int32
   use qa4_lap3d_mod, only: harmonic_basis, harmonic_gradient, panel_nodes, npanel, cross, qa4_lap3d_fit_nodes
