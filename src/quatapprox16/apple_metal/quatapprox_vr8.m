@@ -1,14 +1,14 @@
-// The launch of steps 4 and 7 at order 8. The kernels are in fit_vr8.metal and edges_vr8.metal.
+// The launch of steps 4 and 7 at orders 8 and 4. The kernels are in fit_vr8.metal and edges_vr8.metal, and in the files with a 4.
 #import "patchgeom16/apple_metal/launch.h"
 
-extern const char qa8_metal_source[];
+extern const char qa8_metal_source[], qa4_metal_source[];
 int qa16_gpu_build_fit_r64(int ikernel, int patches, void *frame, const void *f, void *fit);
 int qa16_gpu_translate_edge_integrand_r64(int ikernel, int patches, const void *group, const void *frame, const void *fit,
                                           const void *levels, const void *omega, void *uc, const void *tnx, const void *roots,
                                           const void *w1, const void *w3, const rrq16_metal_tables *t);
 
 // 0, -3 where there is no code yet, or -4 without a GPU. patch is rrq_frame_r64's, and sigma the density to fit, which for
-// Helmholtz are the 36 modes, without an array. fit(ngpu,P) is what step 7 takes, FIT of the .metal files.
+// Helmholtz are the 36 modes, at order 4 the ten nodes, without an array. fit(ngpu,P) is what step 7 takes, FIT of the .metal files.
 int qa8_gpu_build_fit_r64(const int *ikernel, const int *nv, const int *patches, const void *patch, const void *sigma, void *fit,
                           const rrq8_metal_tables *tables)
 {
@@ -17,11 +17,21 @@ int qa8_gpu_build_fit_r64(const int *ikernel, const int *nv, const int *patches,
     const NSUInteger P = *patches, top = layer%4 == RRQ8_SLP ? 8 : 7;
     static const int nc[4] = {88, 105, 264, 315};                  // NC of the Laplace layers
     static const double none[2];
-    if (!tables || *nv != NV || layer < 0) return -3;
+    if (!tables || layer < 0) return -3;
     @autoreleasepool {
         id<MTLComputeCommandEncoder> pass = nil;
         id<MTLBuffer> values = nil, modes = ARRAY(fit), t;
         const struct call call = {0};
+        if (*nv == NV4) {
+            pass = pg_gpu_start(qa4_metal_source, @"fit4", layer);
+            if (!pass) return -4;
+            t = [pass.device newBufferWithLength:sizeof(struct tables) options:MTLResourceStorageModeShared];
+            pg8_metal_tables(tables, layer, 1, none, 1, t.contents);
+            BIND(pass, ARRAY(patch), ARRAY(sigma), t, ARRAY(fit));
+            [pass dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            pg_gpu_end(pass);
+            return 0;
+        }
         if (equation != STOKES) {
             pass = pg_gpu_start(qa8_metal_source, @"edge_tables", layer);
             if (!pass) return -4;
@@ -66,7 +76,7 @@ int qa8_gpu_build_fit_r64(const int *ikernel, const int *nv, const int *patches,
 }
 
 // Step 7. w1, line and roots are step 5's, angle step 6's. values has the results of the density in the patch's frame, (K,m), and
-// for Helmholtz those of the modes, (36,K,m).
+// for Helmholtz those of the modes, (36,K,m), at order 4 of the nodes, (10,K,m).
 int qa8_gpu_translate_edge_integrand_r64(const int *ikernel, const int *nv, const int *patches, const int64_t *m,
                                          const void *start, const void *tx, const void *group, const void *patch, const void *fit,
                                          const void *levels, const void *angle, void *values, const void *tnx,
@@ -75,6 +85,8 @@ int qa8_gpu_translate_edge_integrand_r64(const int *ikernel, const int *nv, cons
     if (*nv == NV16)
         return qa16_gpu_translate_edge_integrand_r64(*ikernel, *patches, group, patch, fit, levels, angle, values, tnx,
                                                      roots, w1, line, (const void *)tables);
-    return pg8_gpu_targets(qa8_metal_source, @"translate_edge_integrand8", *ikernel, tables, *nv, 1, NULL, 1, *m, patch, tx,
-                           start, group, 7, (const void *[]){fit, w1, line, angle, roots, tnx, values});
+    return pg8_gpu_targets(*nv == NV4 ? qa4_metal_source : qa8_metal_source,
+                           *nv == NV4 ? @"translate_edge_integrand4" : @"translate_edge_integrand8", *ikernel, tables, *nv, 1,
+                           NULL, 1, *m, patch, tx, start, group, 8,
+                           (const void *[]){fit, w1, line, angle, roots, tnx, values, levels});
 }

@@ -34,7 +34,7 @@ static void qa4_sparse_rows(int rows, const int32_t *index, const double *value,
  * fields. d(1/R)/du = -r.tau/R^3 on a closed boundary turns the first two
  * terms into G/R, G = tau.L + r.F', a cubic in u through its values at the
  * GL4 nodes. The integrals of u^k/R, k = 0:3, come from the SSQ weights at
- * GL5 nodes (ssq_moments_at), so no remainder of 1/R^3 is left. */
+ * GL8 nodes (ssq_moments_at), so no remainder of 1/R^3 is left. */
 /* The field of one fit in t. */
 typedef struct {
     float64x2_t g[6][12];               /* u^0:1 and u^2:3 of G on each edge by its twelve terms in t */
@@ -330,7 +330,7 @@ void quaternion_rows_r64(const int slpn, int n, const double *tx, double (*momen
  *     (tau x grad d_i phi)_j/R + (r_j (tau x grad phi)_i - c_j d_i phi)/R^3
  *     - 3 phi c_i r_j/R^5 du.
  * The integrals come from the SSQ weights, as in qa4_lap3d_mod's
- * edge_weights: moments of u^k, k = 0:3, over R, R^3 and R^5 at GL5 nodes
+ * edge_weights: moments of u^k, k = 0:3, over R, R^3 and R^5 at GL8 nodes
  * and, where the root z of R^2 is nonreal, the K3 and K5 remainders at z. */
 
 /* -c.P is a cubic in u through its values at the GL4 nodes. In t it is
@@ -439,9 +439,8 @@ INLINE void ssq_remainder_r64(int rows, const ssq_edges_r64 *p, int e, const int
     pair_c64 k0, k1, cp[3];             /* the K5 remainder of G is Im(k0 G(z) + k1 G'(z)) */
     if (hess) {
         const pair_c64 c5 = {{ka[2], kb[2]}, {ka[3], kb[3]}};
-        pair_c64 s2[3];                 /* the edge's second derivative */
-        ssq_fifth_r64(p, e, o, c3, c5, s2, &k0, &k1);
-        ccross(r, s2, cp);
+        ssq_fifth_r64(o, c3, c5, &k0, &k1);
+        ccross(r, o->s2, cp);
     }
     if (rows == EDGE_GRAD) {
         const pair_c64 k = cmul(k3, cubic_at(p->f[e][0], o));
@@ -522,7 +521,7 @@ INLINE void ssq_node(int rows, const ssq_edges_r64 *p, int e, int k, const float
 INLINE void half_sums(int rows, float64x2_t *high) { if (rows == EDGE_HESS) { high[1] = vmulq_n_f64(high[1], 0.5); high[2] = vmulq_n_f64(high[2], 0.5); high[4] = vmulq_n_f64(high[4], 0.5); } }
 
 /* The terms over R^3 and R^5 of n targets with moments, but for the
- * remainders of the pairs in root: at the GL5 nodes for the pairs with rfc 4,
+ * remainders of the pairs in root: at the GL8 nodes for the pairs with rfc 4,
  * else at the GL6 nodes with the weights of the moments, which EDGE_GRAD
  * leaves to panel_sum_r64. */
 INLINE void ssq_panels_at(int rows, const ssq_edges_r64 *p, int n, const double *tx, const ssq_weights_r64 *w, ssq_moments_r64 *q, ssq_list_r64 *root)
@@ -743,29 +742,26 @@ typedef struct { float64x2_t g[3][NP_R64][3]; } panel_table_r64;
 
 static void panel_table_at(const ssq_edges_r64 *p, panel_table_r64 *q)
 {
-    const double *u = panel_gl6_r64.u, a = u[0]*u[0], b = u[1]*u[1], c = u[2]*u[2];
-    const double r[3] = {a*b*c, -(a*b + a*c + b*c), a + b + c};     /* u^6 at the nodes is r0 + r1 u^2 + r2 u^4 */
-    for (int e = 0; e < 3; ++e) {
-        const double (*s)[4] = p->s[e], *f = p->f[e][0];
-        float64x2_t w[5][3], v[8][3];                               /* -s x tau, tau by powers, times phi */
-#define CROSS(i, j, k, l) (s[i][k]*s[j][l] - s[j][k]*s[i][l])
-        UNROLL for (int i = 0; i < 3; ++i) {
-            const int i1 = (i + 1)%3, i2 = (i + 2)%3;
-            const double n[5] = {CROSS(i2, i1, 0, 1), 2*CROSS(i2, i1, 0, 2), 3*CROSS(i2, i1, 0, 3) + CROSS(i2, i1, 1, 2),
-                                 2*CROSS(i2, i1, 1, 3), CROSS(i2, i1, 2, 3)};
-            UNROLL for (int k = 0; k < 5; ++k) ((double *)w[k])[i] = n[k];
-            UNROLL for (int k = 0; k < 5; ++k) ((double *)w[k])[3 + i] = k < 3 ? (k + 1)*s[i][k + 1] : 0;
-        }
-#undef CROSS
-        UNROLL for (int k = 0; k < 8; ++k)
-            UNROLL for (int i = 0; i < 3; ++i) {
-                float64x2_t t = vdupq_n_f64(0);
-                UNROLL for (int l = 0; l < 4; ++l) if (k - l >= 0 && k - l < 5) t = vfmaq_n_f64(t, w[k - l][i], f[l]);
-                v[k][i] = t;
+    enum { H = NP_R64/2 };              /* the nodes are u, then -u */
+    memset(q, 0, sizeof *q);
+    for (int e = 0; e < 3; ++e)
+        for (int l = 0; l < H; ++l) {
+            float64x2_t v[2][3];
+            for (int h = 0; h < 2; ++h) {
+                const int k = NQ_R64 + l + H*h;
+                const double *s = p->x[e][k], *tau = p->tau[e][k], f = p->fnode[e][k][0];
+                const double a[6] = {f*(s[2]*tau[1] - s[1]*tau[2]), f*(s[0]*tau[2] - s[2]*tau[0]), f*(s[1]*tau[0] - s[0]*tau[1]),
+                                     f*tau[0], f*tau[1], f*tau[2]};
+                memcpy(v[h], a, sizeof a);
             }
-        UNROLL for (int k = 0; k < NP_R64; ++k)
-            UNROLL for (int i = 0; i < 3; ++i) q->g[e][k][i] = vfmaq_n_f64(v[k][i], v[6 + (k & 1)][i], r[k/2]);
-    }
+            UNROLL for (int i = 0; i < 3; ++i) {
+                const float64x2_t even = vaddq_f64(v[0][i], v[1][i]), odd = vsubq_f64(v[0][i], v[1][i]);
+                UNROLL for (int k = 0; k < H; ++k) {
+                    q->g[e][2*k][i] = vfmaq_n_f64(q->g[e][2*k][i], even, panel_gl6_r64.even[l][k]);
+                    q->g[e][2*k + 1][i] = vfmaq_n_f64(q->g[e][2*k + 1][i], odd, panel_gl6_r64.odd[l][k]);
+                }
+            }
+        }
 }
 
 /* The moments m(13) over R of two targets j and j1 and, with q, their sums with it over
@@ -830,7 +826,7 @@ void harmonic_derivatives_r64(int rows, int64_t m, const double *tx, const doubl
         harmonic_field_r64(degree, hess ? ddf[c] : df[c], &b, hess ? turn[c] : v[4 + c], fields.g[c]);
     harmonic_top_r64(degree, f, &b, &fields, df, hess ? ddf : 0);
     const int panels = !hess && w->moments;
-    if (high || !panels) ssq_edges_at(tgl, sxbd, hess ? NF_R64 : 1, v, hess && w->moments ? NP_R64 : 0, &p);
+    if (high || !panels) ssq_edges_at(tgl, sxbd, dsxbd, hess ? NF_R64 : 1, v, w->moments ? NP_R64 : 0, &p);
     panel_table_r64 table;
     if (panels && high) panel_table_at(&p, &table);
     for (int64_t j0 = 0; j0 < m; j0 += EDGE_CHUNK) {
@@ -931,7 +927,7 @@ void harmonic_translate_r64(int rows, int64_t m, const double *tx, const double 
 #undef MOMENTS
     for (int c = 0; c < nf; ++c)        /* an even number of terms */
         if (n[c] & 1) { memset(table[c][n[c]], 0, sizeof table[c][0]); from[c][n[c]++] = 0; }
-    ssq_edges_at(tgl, sxbd, 0, 0, ns && w->moments ? NP_R64 : 0, &p);
+    ssq_edges_at(tgl, sxbd, dsxbd, 0, 0, ns && w->moments ? NP_R64 : 0, &p);
     for (int64_t j0 = 0; j0 < m; j0 += EDGE_CHUNK) {
         const int nt = (int)(m - j0 < EDGE_CHUNK ? m - j0 : EDGE_CHUNK);
         const double *t = tx + 3*j0;
@@ -1036,7 +1032,7 @@ int qa4_lap3dslp_translate_edge_integrand(int64_t m, const double *tx, const dou
     edge_basis_at(sxbd, dsxbd, &b);
     harmonic_field_r64(4, f, &b, 0, fields.g[0]);
     harmonic_top_r64(4, f, &b, &fields, 0, 0);
-    if (!moments) ssq_edges_at(tgl, sxbd, 0, 0, 0, &p);
+    if (!moments) ssq_edges_at(tgl, sxbd, dsxbd, 0, 0, 0, &p);
     for (int64_t j0 = 0; j0 < m; j0 += EDGE_CHUNK) {
         const int n = (int)(m - j0 < EDGE_CHUNK ? m - j0 : EDGE_CHUNK);
         const double *t = tx + 3*j0;
@@ -1100,7 +1096,7 @@ void quaternion_integration_r64(const int slpn, int64_t m, const double *tx, con
     ssq_edges_r64 p;
     edge_patch_r64 field[3];
     double slope[ROWS_NB][16];
-    if (!moments) ssq_edges_at(tgl, sxbd, 0, 0, 0, &p);
+    if (!moments) ssq_edges_at(tgl, sxbd, dsxbd, 0, 0, 0, &p);
     if (nc == 1) {
         edge_slopes_r64 slopes;
         edge_slopes_at(sxbd, dsxbd, &slopes);
@@ -1162,13 +1158,13 @@ INLINE int sto3d_high(const int rows, int ikernel)
     return rows ? sto3d_block(ikernel) + (ikernel == STO_DLP ? 0 : 6) : 3;
 }
 
-static void sto3d_edges_at(const double *tgl, const double *sxbd, int nv, const double *v, int panels, sto3d_edges *q)
+static void sto3d_edges_at(const double *tgl, const double *sxbd, const double *dsxbd, int nv, const double *v, int panels, sto3d_edges *q)
 {
     const int nodes = NQ + panels;
     float64x2_t f[5][6];
     for (int c = 0; c < nv; ++c)
         for (int i = 0; i < 6; ++i) f[c][i] = (float64x2_t){v[10*i + c], v[10*i + 5 + c]};
-    ssq_edges_at(tgl, sxbd, nv, (const float64x2_t (*)[6])f, panels, &q->p);
+    ssq_edges_at(tgl, sxbd, dsxbd, nv, (const float64x2_t (*)[6])f, panels, &q->p);
     for (int j = 0; j < nodes; ++j)
         for (int k = 0; k < 4; ++k) {
             const double *u = q->p.u[j], *a = (const double *)cubic_r64[k];
@@ -1190,10 +1186,6 @@ INLINE pair_c64 rdot3(const float64x2_t *a, const pair_c64 *b)
                       FMAD(FMAD(vmulq_f64(a[0], b[0].im), a[1], b[1].im), a[2], b[2].im)};
 }
 INLINE pair_c64 cneg(pair_c64 a) { return (pair_c64){vnegq_f64(a.re), vnegq_f64(a.im)}; }
-INLINE pair_c64 cmla(pair_c64 s, pair_c64 a, pair_c64 b)
-{
-    return (pair_c64){vfmsq_f64(FMAD(s.re, a.re, b.re), a.im, b.im), FMAD(FMAD(s.im, a.re, b.im), a.im, b.re)};
-}
 
 /* The terms at node k of edge e for the weights v3 of 1/R^3 and v5 of 6/R^5. */
 INLINE void sto3d_node(const int rows, const int ikernel, const sto3d_edges *g, int e, int k, const float64x2_t *a,
@@ -1257,7 +1249,7 @@ INLINE void sto3d_remainder(const int rows, const int ikernel, const sto3d_edges
     const double *ka = w->correction + 2*depth*at[0], *kb = w->correction + 2*depth*at[1];
     const pair_c64 c3 = {{ka[0], kb[0]}, {ka[1], kb[1]}}, k3 = cmul(c3, o->g), *r = o->r, *t = o->t;
     float64x2_t a[3], sum[4*HIGH];
-    pair_c64 c[3], ar = k3, at1 = k3, s2[3], cp[3], k0 = k3, k1 = k3;
+    pair_c64 c[3], ar = k3, at1 = k3, cp[3], k0 = k3, k1 = k3;
     ccross(r, t, c);
     if (ikernel != STO_DLP) {
         UNROLL for (int i = 0; i < 3; ++i) a[i] = (float64x2_t){tnx[3*j + i], tnx[3*j1 + i]};
@@ -1266,7 +1258,7 @@ INLINE void sto3d_remainder(const int rows, const int ikernel, const sto3d_edges
     if (ikernel == STO_DLPN) {
         /* k0 and k1 of -6/R^5 */
         const pair_c64 c5 = {{ka[2], kb[2]}, {ka[3], kb[3]}};
-        ssq_fifth_r64(&g->p, e, o, c3, c5, s2, &k0, &k1);
+        ssq_fifth_r64(o, c3, c5, &k0, &k1);
         k0 = cscale(k0, vdupq_n_f64(-4)); k1 = cscale(k1, vdupq_n_f64(-4));
         at1 = rdot3(a, t);
     }
@@ -1285,7 +1277,7 @@ INLINE void sto3d_remainder(const int rows, const int ikernel, const sto3d_edges
             pair_c64 tf[3], df[3];
             UNROLL for (int i = 0; i < 3; ++i) df[i] = cubic_slope_at(g->p.f[e][i], o);
             ccross(t, f, tf);
-            ccross(r, s2, cp);
+            ccross(r, o->s2, cp);
             const pair_c64 rq = cdot(c, f), s = cmul(k3, ar), arq = cmul(ar, rq), two = cadd(s, s);
             const pair_c64 kt = cmul(k1, arq), kac = cmul(k3, rdot3(a, c));
             pair_c64 kr = csub(cmul(k3, rdot3(a, tf)), cmul(two, f[3]));
@@ -1305,7 +1297,7 @@ INLINE void sto3d_remainder(const int rows, const int ikernel, const sto3d_edges
         if (ikernel == STO_DLPN) UNROLL for (int k = 0; k < 4; ++k) dL[k] = cubic_slope_at((const double *)cubic_r64[k], o);
         if (ikernel == STO_DLP) UNROLL for (int h = 0; h < 3; ++h) { const pair_c64 s = cneg(cmul(k3, r[h])); UNROLL for (int i = 0; i < 3; ++i) v[3*h + i] = cmul(s, c[i]); }
         if (ikernel == STO_DLPN) {
-            ccross(r, s2, cp);
+            ccross(r, o->s2, cp);
             const pair_c64 s = cmul(k3, ar), kac = cmul(k3, rdot3(a, c)), k0r = cmul(k0, ar), k1r = cmul(k1, ar), k1t = cmul(k1, at1);
             UNROLL for (int h = 0; h < 3; ++h) {
                 const int h1 = (h + 1)%3, h2 = (h + 2)%3;
@@ -1336,7 +1328,7 @@ INLINE void sto3d_remainder(const int rows, const int ikernel, const sto3d_edges
 }
 
 /* The terms over R^3 and R^5 of n targets with moments, but for the
- * remainders of the pairs in root: at the GL5 nodes for the pairs with rfc 4,
+ * remainders of the pairs in root: at the GL8 nodes for the pairs with rfc 4,
  * else at the panels' nodes with the weights of the moments. */
 INLINE void sto3d_panels_at(const int rows, const int ikernel, const sto3d_edges *g, int n, const double *tx, const double *tnx,
                             const ssq_weights_r64 *w, sto3d_moments *q, ssq_list_r64 *root)
@@ -1455,7 +1447,7 @@ INLINE void sto3d_integration(const int ikernel, int64_t m, const double *tx, co
 {
     const int velocity = ikernel == STO_SLP || ikernel == STO_DLP, degree = velocity ? 4 : 3;
     sto3d_edges g;
-    sto3d_edges_at(tgl, sxbd, ikernel == STO_SLP ? 0 : ikernel == STO_DLP ? 3 : ikernel == STO_SLPN ? 2 : 5, v, ikernel != STO_SLP && w->moments ? sto3d_panel(ikernel) : 0, &g);
+    sto3d_edges_at(tgl, sxbd, dsxbd, ikernel == STO_SLP ? 0 : ikernel == STO_DLP ? 3 : ikernel == STO_SLPN ? 2 : 5, v, ikernel != STO_SLP && w->moments ? sto3d_panel(ikernel) : 0, &g);
     for (int64_t j0 = 0; j0 < m; j0 += EDGE_CHUNK) {
         const int n = (int)(m - j0 < EDGE_CHUNK ? m - j0 : EDGE_CHUNK);
         const double *t = tx + 3*j0, *a = tnx ? tnx + 3*j0 : 0;
@@ -1623,7 +1615,7 @@ INLINE void sto3d_translate(const int ikernel, int64_t m, const double *tx, cons
     const int nd = ikernel == STO_SLP ? NS : N, ns = sto3d_high(1, ikernel), nb = sto3d_block(ikernel), traction = ikernel >= STO_SLPN;
     const sto3d_patch *p = &t->p;
     sto3d_edges g;
-    sto3d_edges_at(tgl, sxbd, 0, 0, ikernel != STO_SLP && w->moments ? sto3d_panel(ikernel) : 0, &g);
+    sto3d_edges_at(tgl, sxbd, dsxbd, 0, 0, ikernel != STO_SLP && w->moments ? sto3d_panel(ikernel) : 0, &g);
     for (int64_t j0 = 0; j0 < m; j0 += EDGE_CHUNK) {
         const int n = (int)(m - j0 < EDGE_CHUNK ? m - j0 : EDGE_CHUNK);
         const double *tj = tx + 3*j0, *aj = traction ? tnx + 3*j0 : 0;

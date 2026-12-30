@@ -931,26 +931,45 @@ void qa16_x86_omegasdlp(int64_t m, const double *tx, const double complex *momen
 }
 
 /* The harmonic product has three fields per set, with real and imaginary
- * orders interleaved. Each vector samples the same order at four targets. */
-static inline vector_complex edge_order(const double *base, int stride, int count, int l, int p)
+ * orders interleaved. Transpose them once, one lane per target. */
+typedef vec edge_harmonics[3][(ORDER+1)*(ORDER+1)];
+static void load_harmonics(const double *base, int width, int stride, int count, edge_harmonics v)
+{
+    for (int c = 0; c < 3; ++c, base += width) {
+        const double *q[4];
+        for (int lane = 0; lane < 4; ++lane) q[lane] = base+(lane < count ? lane*stride : 0);
+        int i = 0;
+        for (; i+3 < width; i += 4) {
+            const vec x = _mm256_loadu_pd(q[0]+i), y = _mm256_loadu_pd(q[1]+i);
+            const vec z = _mm256_loadu_pd(q[2]+i), w = _mm256_loadu_pd(q[3]+i);
+            const vec a = _mm256_unpacklo_pd(x,y), b = _mm256_unpackhi_pd(x,y);
+            const vec d = _mm256_unpacklo_pd(z,w), e = _mm256_unpackhi_pd(z,w);
+            v[c][i] = _mm256_permute2f128_pd(a,d,0x20);
+            v[c][i+1] = _mm256_permute2f128_pd(b,e,0x20);
+            v[c][i+2] = _mm256_permute2f128_pd(a,d,0x31);
+            v[c][i+3] = _mm256_permute2f128_pd(b,e,0x31);
+        }
+        for (; i < width; ++i) v[c][i] = _mm256_setr_pd(q[0][i],q[1][i],q[2][i],q[3][i]);
+    }
+}
+
+static inline vector_complex edge_order(const vec *v, int l, int p)
 {
     if (p > l) return (vector_complex){0};
-    const double *v = base+l*l-1+(p ? 2*p-1 : 0);
-    return (vector_complex){load_targets(v,stride,count),p ? load_targets(v+1,stride,count) : _mm256_setzero_pd()};
+    v += l*l-1+(p ? 2*p-1 : 0);
+    return (vector_complex){v[0],p ? v[1] : _mm256_setzero_pd()};
 }
 
 /* Apply the transposed derivative stencil to H^T W. The real order-zero
  * row combines both conjugate orders. Global x is the harmonic polar axis. */
-static inline void edge_moment(const double *base, int width, int stride, int count, int l, int p, vector_complex w[4])
+static double edge_stencil[ORDER+1][ORDER+1][3];  // its axial, up and down factors, made with the tables below
+static inline void edge_moment(edge_harmonics v, int l, int p, vector_complex w[4])
 {
-    const double axial = sqrt((l-p)*(l+p)), up = (p ? 0.5 : 1)*sqrt((l-p)*(l-p-1));
-    const double down = 0.5*sqrt((l+p)*(l+p-1));
+    const double axial = edge_stencil[l][p][0], up = edge_stencil[l][p][1], down = edge_stencil[l][p][2];
     vector_complex dx[3], dy[3], dz[3];
     for (int c = 0; c < 3; ++c) {
-        const double *v = base+c*width;
-        const vector_complex lo = p ? edge_order(v,stride,count,l-1,p-1) : (vector_complex){0};
-        const vector_complex mid = edge_order(v,stride,count,l-1,p);
-        const vector_complex hi = edge_order(v,stride,count,l-1,p+1);
+        const vector_complex lo = p ? edge_order(v[c],l-1,p-1) : (vector_complex){0};
+        const vector_complex mid = edge_order(v[c],l-1,p), hi = edge_order(v[c],l-1,p+1);
         dx[c] = (vector_complex){axial*mid.re,axial*mid.im};
         dy[c] = (vector_complex){up*hi.re-down*lo.re,up*hi.im-down*lo.im};
         dz[c] = (vector_complex){-(up*hi.im+down*lo.im),up*hi.re+down*lo.re};
@@ -959,35 +978,6 @@ static inline void edge_moment(const double *base, int width, int stride, int co
     w[1] = (vector_complex){dy[2].re-dz[1].re,dy[2].im-dz[1].im};
     w[2] = (vector_complex){dz[0].re-dx[2].re,dz[0].im-dx[2].im};
     w[3] = (vector_complex){dx[1].re-dy[0].re,dx[1].im-dy[0].im};
-}
-
-/* Columns are (value,x,y,z) per target. Keep the two degree-one
- * moments from the line and solid-angle terms, and fill degrees 2:16. */
-void qa16_x86_dlp_edge_moments(int64_t ncol, const double *restrict product, double complex *restrict moments)
-{
-    for (int64_t first = 0; first < ncol; first += 16)
-        for (int slot = 0; slot < 4 && first+slot < ncol; ++slot) {
-            const int64_t col = first+slot;
-            const int count = ncol-col >= 16 ? 4 : (int)(ncol-col+3)/4;
-            for (int l = 2; l <= ORDER; ++l)
-                for (int p = 0; p <= l; ++p) {
-                    vector_complex w[4];
-                    edge_moment(product+3*H*col,H,12*H,count,l,p,w);
-                    double *dst = (double *)(moments+4*(col*COEFFICIENTS+harmonic_index(l,l-p)));
-                    // Transpose two components at a time into Fortran complex rows.
-                    for (int c = 0; c < 4; c += 2) {
-                        vec x = w[c].re, y = p ? w[c].im : _mm256_setzero_pd();
-                        vec z = w[c+1].re, v = p ? w[c+1].im : _mm256_setzero_pd();
-                        vec a = _mm256_unpacklo_pd(x,y), b = _mm256_unpackhi_pd(x,y);
-                        vec u = _mm256_unpacklo_pd(z,v), s = _mm256_unpackhi_pd(z,v);
-                        const int ld = 32*COEFFICIENTS;
-                        _mm256_storeu_pd(dst+2*c,_mm256_permute2f128_pd(a,u,0x20));
-                        if (count > 1) _mm256_storeu_pd(dst+2*c+ld,_mm256_permute2f128_pd(b,s,0x20));
-                        if (count > 2) _mm256_storeu_pd(dst+2*c+2*ld,_mm256_permute2f128_pd(a,u,0x31));
-                        if (count > 3) _mm256_storeu_pd(dst+2*c+3*ld,_mm256_permute2f128_pd(b,s,0x31));
-                    }
-                }
-        }
 }
 
 /* Pair the signed orders p-r and p+r for each DLP column, as in the
@@ -999,9 +989,7 @@ typedef struct { int a, b; double re, im, second; } dlpn_mode;
 static dlpn_term dlpn_terms[OMEGA_TERMS];
 static dlpn_mode dlpn_modes[DLPN_MODES];
 static int dlpn_offset[COEFFICIENTS+1];
-// Matrix assembly and DLPnn retain the original table and displacement layout.
-static int imag_only[COEFFICIENTS];
-static dlpn_term apply_terms[OMEGA_TERMS];
+static int imag_only[COEFFICIENTS];  // from here on a row's updates take only Im(moment)
 
 // The two lowered DLPnn translations also retain the order-zero column.
 static dlpn_term dlpnn_terms[OMEGA_TERMS];
@@ -1014,7 +1002,12 @@ static void make_dlpn_tables(void)
 {
     pthread_once(&omega_tables_once,make_omega_tables);
     int entry = 0, modes = 0, lower = 0;
-    for (int l = 1; l <= ORDER; ++l)
+    for (int l = 1; l <= ORDER; ++l) {
+        for (int p = 0; p <= l; ++p) {
+            edge_stencil[l][p][0] = sqrt((l-p)*(l+p));
+            edge_stencil[l][p][1] = (p ? 0.5 : 1)*sqrt((l-p)*(l-p-1));
+            edge_stencil[l][p][2] = 0.5*sqrt((l+p)*(l+p-1));
+        }
         for (int r = l; r >= 0; --r) {
             const int row = harmonic_index(l,l-r);
             dlpn_offset[row] = entry;
@@ -1040,36 +1033,66 @@ static void make_dlpn_tables(void)
                         dlpnn_scale[modes] = d+1;
                         dlpn_modes[modes++] = (dlpn_mode){a,b,re,im,second};
                     }
-                    dlpn_terms[entry++] = (dlpn_term){harmonic_index(l+d-1,p-1),i};
                     // A lone order-zero displacement multiplies only Im(moment).
-                    if (p == r && !b) imag[tail++] = dlpn_terms[entry-1];
-                    else apply_terms[full++] = dlpn_terms[entry-1];
+                    const dlpn_term term = {harmonic_index(l+d-1,p-1),i};
+                    if (p == r && !b) imag[tail++] = term;
+                    else dlpn_terms[full++] = term;
+                    ++entry;
                     if (l+d < ORDER) dlpnn_terms[lower++] = (dlpn_term){harmonic_index(l+d,p),i};
                 }
             }
             imag_only[row] = full;
-            memcpy(apply_terms+full,imag,tail*sizeof(*imag));
+            memcpy(dlpn_terms+full,imag,tail*sizeof(*imag));
         }
+    }
     assert(lower <= OMEGA_TERMS);
     assert(modes == DLPN_MODES && entry == 5900);
     dlpn_offset[COEFFICIENTS] = entry;
 }
 
+/* Columns are (value,x,y,z) per target. Keep the two degree-one
+ * moments from the line and solid-angle terms, and fill degrees 2:16. */
+void qa16_x86_dlp_edge_moments(int64_t ncol, const double *restrict product, double complex *restrict moments)
+{
+    pthread_once(&dlpn_once,make_dlpn_tables);
+    for (int64_t first = 0; first < ncol; first += 16)
+        for (int slot = 0; slot < 4 && first+slot < ncol; ++slot) {
+            const int64_t col = first+slot;
+            const int count = ncol-col >= 16 ? 4 : (int)(ncol-col+3)/4;
+            edge_harmonics v;
+            load_harmonics(product+3*H*col,H,12*H,count,v);
+            for (int l = 2; l <= ORDER; ++l)
+                for (int p = 0; p <= l; ++p) {
+                    vector_complex w[4];
+                    edge_moment(v,l,p,w);
+                    double *dst = (double *)(moments+4*(col*COEFFICIENTS+harmonic_index(l,l-p)));
+                    // Transpose two components at a time into Fortran complex rows.
+                    for (int c = 0; c < 4; c += 2) {
+                        vec x = w[c].re, y = p ? w[c].im : _mm256_setzero_pd();
+                        vec z = w[c+1].re, t = p ? w[c+1].im : _mm256_setzero_pd();
+                        vec a = _mm256_unpacklo_pd(x,y), b = _mm256_unpackhi_pd(x,y);
+                        vec u = _mm256_unpacklo_pd(z,t), s = _mm256_unpackhi_pd(z,t);
+                        const int ld = 32*COEFFICIENTS;
+                        _mm256_storeu_pd(dst+2*c,_mm256_permute2f128_pd(a,u,0x20));
+                        if (count > 1) _mm256_storeu_pd(dst+2*c+ld,_mm256_permute2f128_pd(b,s,0x20));
+                        if (count > 2) _mm256_storeu_pd(dst+2*c+2*ld,_mm256_permute2f128_pd(a,u,0x31));
+                        if (count > 3) _mm256_storeu_pd(dst+2*c+3*ld,_mm256_permute2f128_pd(b,s,0x31));
+                    }
+                }
+        }
+}
+
 /* W_c = T^T I_c + (dT/dx_c)^T I_0. Keep four targets per vector and
  * reuse the paired value modes across all three derivative axes. */
 void qa16_x86_dlpn_backward(int64_t m, const double *tx, const double complex *restrict moments,
-                           double *restrict output, const _Bool *apply)
+                           double *restrict output)
 {
-    const int fast = apply && *apply;
     pthread_once(&dlpn_once,make_dlpn_tables);
-    const dlpn_term *terms = fast ? apply_terms : dlpn_terms;
-    const int *split = fast ? imag_only : dlpn_offset+1;
     const int stride = 16*COEFFICIENTS;  // 4 complex components times 4 sets
     for (int64_t start = 0; start < m; start += 4) {
         const int count = m-start < 4 ? (int)(m-start) : 4;
         vector_complex h[4][COEFFICIENTS];
-        if (fast) qa16_x86_backward_harmonics(count,tx+3*start,ORDER-1,1,h);
-        else displacement_vectors(count,4,ORDER-1,tx+3*start,h);
+        qa16_x86_backward_harmonics(count,tx+3*start,ORDER-1,1,h);
         _Alignas(64) vector_complex modes[2][DLPN_MODES];
         for (int axis = 1; axis <= 3; ++axis) {
             __m256d sum[SOURCES][4] = {0};
@@ -1094,8 +1117,8 @@ void qa16_x86_dlpn_backward(int64_t m, const double *tx, const double complex *r
                         w[k][t].im = load_targets(v+1,2*stride,count)*scale;
                     }
                 #pragma GCC unroll 2
-                for (int e = dlpn_offset[row]; e < split[row]; ++e) {
-                    const int i = terms[e].mode, col = terms[e].col;
+                for (int e = dlpn_offset[row]; e < imag_only[row]; ++e) {
+                    const int i = dlpn_terms[e].mode, col = dlpn_terms[e].col;
                     for (int k = 0; k < 4; ++k) {
                         vec v = sum[col][k];
                         for (int t = 0; t < 2; ++t) {
@@ -1105,8 +1128,8 @@ void qa16_x86_dlpn_backward(int64_t m, const double *tx, const double complex *r
                         sum[col][k] = v;
                     }
                 }
-                for (int e = split[row]; e < dlpn_offset[row+1]; ++e) {
-                    const int i = terms[e].mode, col = terms[e].col;
+                for (int e = imag_only[row]; e < dlpn_offset[row+1]; ++e) {
+                    const int i = dlpn_terms[e].mode, col = dlpn_terms[e].col;
                     for (int k = 0; k < 4; ++k) {
                         vec v = _mm256_fmadd_pd(modes[0][i].re,w[k][0].im,sum[col][k]);
                         sum[col][k] = _mm256_fmadd_pd(modes[1][i].re,w[k][1].im,v);
@@ -1124,11 +1147,9 @@ void qa16_x86_dlpn_backward(int64_t m, const double *tx, const double complex *r
  * and alpha product with chi, including the swapped-edge correction. */
 static inline __attribute__((always_inline))
 void edge_translate(int64_t m, const double *tx, const double *product, const double *second, int stride,
-                    const double complex *low, double *alpha, double *chi, int fast)
+                    const double complex *low, double *alpha, double *chi)
 {
     pthread_once(&dlpn_once,make_dlpn_tables);
-    const dlpn_term *terms = fast ? apply_terms : dlpn_terms;
-    const int *split = fast ? imag_only : dlpn_offset+1;
     const int sets = chi ? 2 : 1, width = chi ? (ORDER+1)*(ORDER+1)-1 : H;
     for (int64_t start = 0; start < m; start += 4) {
         const int count = m-start < 4 ? (int)(m-start) : 4;
@@ -1137,8 +1158,9 @@ void edge_translate(int64_t m, const double *tx, const double *product, const do
         _Alignas(64) vector_complex modes[DLPN_MODES];
         __m256d sum[sets][SOURCES][4];
         memset(sum[0],0,sizeof(sum[0]));
-        if (fast) qa16_x86_backward_harmonics(count,tx+3*start,ORDER-2+sets,0,h);
-        else displacement_vectors(count,1,ORDER-2+sets,tx+3*start,h);
+        qa16_x86_backward_harmonics(count,tx+3*start,ORDER-2+sets,0,h);
+        edge_harmonics v[2];
+        for (int s = 0; s < sets; ++s) load_harmonics(s ? base2 : base,width,stride,count,v[s]);
         for (int i = 0; i < DLPN_MODES; ++i) {
             const dlpn_mode v = dlpn_modes[i];
             modes[i].re = v.re*h[0][v.a].re+v.second*h[0][v.b].re;
@@ -1163,14 +1185,14 @@ void edge_translate(int64_t m, const double *tx, const double *product, const do
                 vector_complex w[2][4];
                 for (int s = 0; s < sets; ++s) {
                     if (l == 1) {
-                        const double complex *v = low+12*(sets*start+s)+4*row;
-                        for (int c = 0; c < 4; ++c) w[s][c] = moment_vector(v+c,count,12*sets,p);
+                        const double complex *first = low+12*(sets*start+s)+4*row;
+                        for (int c = 0; c < 4; ++c) w[s][c] = moment_vector(first+c,count,12*sets,p);
                     } else {
-                        edge_moment(s ? base2 : base,width,stride,count,l,p,w[s]);
+                        edge_moment(v[s],l,p,w[s]);
                     }
                     if (s) {
                         for (int c = 0; c < 3; ++c) {
-                            const vector_complex value = edge_order(base+c*width,stride,count,l,p);
+                            const vector_complex value = edge_order(v[0][c],l,p);
                             w[s][c+1].re -= value.re;
                             w[s][c+1].im -= value.im;
                         }
@@ -1183,8 +1205,8 @@ void edge_translate(int64_t m, const double *tx, const double *product, const do
                 }
                 // Alpha and chi share the signed modes and one traversal of the row.
                 #pragma GCC unroll 12
-                for (int e = dlpn_offset[row]; e < split[row]; ++e) {
-                    const dlpn_term t = terms[e];
+                for (int e = dlpn_offset[row]; e < imag_only[row]; ++e) {
+                    const dlpn_term t = dlpn_terms[e];
                     const vector_complex z = modes[t.mode];
                     for (int s = 0; s < sets; ++s)
                         for (int c = 0; c < 4; ++c) {
@@ -1193,8 +1215,8 @@ void edge_translate(int64_t m, const double *tx, const double *product, const do
                             sum[s][t.col][c] = x;
                         }
                 }
-                for (int e = split[row]; e < dlpn_offset[row+1]; ++e) {
-                    const dlpn_term t = terms[e];
+                for (int e = imag_only[row]; e < dlpn_offset[row+1]; ++e) {
+                    const dlpn_term t = dlpn_terms[e];
                     const vec z = modes[t.mode].re;
                     for (int s = 0; s < sets; ++s)
                         for (int c = 0; c < 4; ++c)
@@ -1212,16 +1234,16 @@ void edge_translate(int64_t m, const double *tx, const double *product, const do
 }
 
 void qa16_x86_dlp_edge_translate(int64_t m, const double *tx, const double *product, const double complex *low,
-                                  double *omega, const _Bool *apply)
+                                  double *omega)
 {
-    edge_translate(m,tx,product,product,3*H,low,omega,NULL,apply && *apply);
+    edge_translate(m,tx,product,product,3*H,low,omega,NULL);
 }
 
 void qa16_x86_slp_edge_translate(int64_t m, const double *tx, const double *product, const double complex *low,
-                                  double *alpha, double *chi, const _Bool *apply)
+                                  double *alpha, double *chi)
 {
     const int width = (ORDER+1)*(ORDER+1)-1;
-    edge_translate(m,tx,product,product+3*width,6*width,low,alpha,chi,apply && *apply);
+    edge_translate(m,tx,product,product+3*width,6*width,low,alpha,chi);
 }
 
 /* Backward LocLoc with the output degree lowered by one or two. Keep
@@ -1296,6 +1318,8 @@ void qa16_x86_dlpnn_backward(int64_t m, const double *tx, const double *product,
             if (order) memset(lower[set],0,sizeof(lower[set]));
             else memset(sum,0,sizeof(sum));
             const int64_t index = 10*start+set;
+            edge_harmonics field;
+            load_harmonics(product+3*H*index,H,30*H,count,field);
             for (int l = 1; l <= ORDER-order; ++l)
                 for (int p = 0; p <= l; ++p) {
                     const int row = harmonic_index(l,l-p);
@@ -1304,7 +1328,7 @@ void qa16_x86_dlpnn_backward(int64_t m, const double *tx, const double *product,
                         for (int c = 0; c < 4; ++c)
                             w[c] = moment_vector(low+12*index+4*row+c,count,120,p);
                     } else {
-                        edge_moment(product+3*H*index,H,30*H,count,l,p,w);
+                        edge_moment(field,l,p,w);
                     }
                     for (int c = 0; c < 4; ++c) {
                         w[c].re *= dlp_row_factor[row];

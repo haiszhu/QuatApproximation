@@ -18,13 +18,15 @@ typedef __m256d v4;
 #define NMA(a, b, c) _mm256_fnmadd_pd(a, b, c)
 #define LOAD(p) _mm256_loadu_pd(p)
 
-enum { NS = 10, NB = 12, NEVEN = 15, N = 25, GL5 = 5, PANEL = 6, PANEL_DLPN = 8 };
+enum { NS = 10, NB = 12, NEVEN = 15, N = 25, GL8 = 8, PANEL = 6, PANEL_DLPN = 8 };
 #define TERMS(d) ((d)*((d) + 1)/2)              /* the first even term of degree d; the odd ones follow NEVEN */
 enum { STO_DLP = 10, STO_SLP = 11, STO_SLPN = 12, STO_DLPN = 13 };      /* rrq4_mod's numbers */
 static const int fit_node[5] = {0, 1, 2, 3, 11};        /* the edge nodes of the harmonic fit */
 
 /* By node l, the coefficients of u^k of the polynomial that is 1 at node l of a Gauss-Legendre rule and 0 at the others. */
 static double cubic[4][4], gl6_u[6], gl6[6][6], gl8_u[8], gl8[8][8];
+/* Those of degree 7 whose value, k < 4, or slope is 1 at a GL4 node, all other values and slopes there 0: they give the edge. */
+static double hermite[8][8];
 static pthread_once_t tables_once = PTHREAD_ONCE_INIT;
 static void lagrange(int n, double *u, double *c)
 {
@@ -55,6 +57,12 @@ static void make_tables(void)
 {
     double u[4];
     lagrange(4, u, cubic[0]); lagrange(6, gl6_u, gl6[0]); lagrange(8, gl8_u, gl8[0]);
+    for (int k = 0; k < 4; ++k) {
+        const double *p = cubic[k], slope = p[1] + u[k]*(2*p[2] + u[k]*3*p[3]);
+        double *h = hermite[k], *g = hermite[4 + k];
+        for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) { h[i + j] += p[i]*p[j]; g[i + j + 1] += p[i]*p[j]; }
+        for (int i = 0; i < 8; ++i) { g[i] -= u[k]*h[i]; h[i] -= 2*slope*g[i]; }
+    }
 }
 /* Every kernel that needs the tables calls this first. */
 static void need_tables(void) { pthread_once(&tables_once, make_tables); }

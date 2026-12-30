@@ -1,5 +1,5 @@
 // Order 8 on Metal: step 7, the edge integrals of the fit. edge_weights and weights take steps 5 and 6 as well, for the
-// merged kernels in rrq8_close.metal.
+// merged kernels in rrq8_close.metal. Order 4 has its kernel in edges_vr4.metal and takes edge_integral, for Stokes, from here.
 
 #if !SEPARATE
 struct Edge {
@@ -94,7 +94,7 @@ struct Degree<0> {
     static inline void integrals(thread const float *, float3, thread float *) {}
 };
 
-#if EQUATION != 2
+#if EQUATION != 2 && ORDER == 8
 // A target's integrals, in the patch's frame: the integrals of the harmonics and the weights of 1/R, contracted with the
 // coefficients of the fits. mode(C,K) has those of the 36 modes, four in each V, or that of one density, with V a float and C = 1.
 template <class V, int C>
@@ -161,7 +161,7 @@ kernel void translate_edge_integrand8(device const Patch *patches [[buffer(0)]],
         for (int j = 0; j < COLUMNS; ++j) values[COLUMNS * (K * id + k) + j] = mode[k][j];
 }
 #endif
-#else
+#elif EQUATION == 2
 // A complex vector.
 struct Complex3 {
     float3 re, im;
@@ -180,29 +180,31 @@ inline Complex3 cadd(Complex3 a, Complex3 b) { return {a.re + b.re, a.im + b.im}
 // Im(a b).
 inline float3 imag_of(float2 a, Complex3 b) { return a.x * b.im + a.y * b.re; }
 
-// The integral over an edge. r, d = y', f and the scalars tau = y'.(N x v) and
-// s = N.v: the part over R^3 with one r, with two and, over R^5, with three.
+// sum and what the integral over an edge takes at a node with the weight w of 1/R^3. r, d = y', f and the scalars
+// tau = y'.(N x v) and s = N.v: the part over R^3 with one r, with two and, over R^5, with three.
+inline float3 edge_node(float3 sum, float3 r, float r2, float3 d, float3 f, float tau, float s, float3 a, float w)
+{
+    if (LAYER == DLP) return sum + (w * dot(r, f)) * cross(d, r);
+    const float ra = dot(r, a);
+    const float3 g = -ra * (tau * r + s * cross(d, r));
+    if (LAYER == SLPN) return sum + w * g;
+    const float3 q = cross(d, f), u = cross(r, d);
+    return sum + w * (ra * q + dot(a, q) * r - dot(a, u) * f - dot(a, f) * u + 2 * g - (6 * ra * dot(r, q) / r2) * r);
+}
+// The integral over an edge from the weights w1 of 1/R at its NG nodes. lines has f and tau there, then s, and after the three edges
+// the same by powers of t.
 template <class G>
 inline float3 edge_integral(device const Patch &p, constant Tables &tables, int e, Point x, float3 a,
                             device const float *w1, float3 root, G lines)
 {
     float3 sum = 0;
-    float3 r[8];
-    float r2[8];
-    const G value = lines + 16 * e, power = lines + 2 * NE + 16 * e;
-    for (int i = 0; i < 8; ++i) {
-        r[i] = (load(p.y[8 * e + i]) - x.hi) + (load(p.y_lo[8 * e + i]) - x.lo);
-        r2[i] = dot(r[i], r[i]);
-        const float3 d = load(p.dy[8 * e + i]), f = value[2 * i].xyz;
-        const float w = w1[i] / r2[i], tau = value[2 * i].w, s = value[2 * i + 1].x;
-        if (LAYER == DLP) { sum += (w * dot(r[i], f)) * cross(d, r[i]); continue; }
-        const float ra = dot(r[i], a);
-        const float3 g = -ra * (tau * r[i] + s * cross(d, r[i]));
-        if (LAYER == SLPN) { sum += w * g; continue; }
-        const float3 q = cross(d, f), u = cross(r[i], d);
-        sum += w * (ra * q + dot(a, q) * r[i] - dot(a, u) * f - dot(a, f) * u + 2 * g -
-                    (6 * ra * dot(r[i], q) / r2[i]) * r[i]);
-    }
+    float3 r[NG];
+    float r2[NG];
+    const G value = lines + 2 * NG * e, power = lines + 2 * NG * (3 + e);
+    edge_nodes(p, e, x, r, r2);
+    for (int i = 0; i < NG; ++i)
+        sum = edge_node(sum, r[i], r2[i], load(p.dy[NG * e + i]), value[2 * i].xyz, value[2 * i].w, value[2 * i + 1].x, a,
+                        w1[i] / r2[i]);
     if (root.z == 0) return sum;
     // A target on an edge's extension has b = 0, and rho below no digit. There b
     // is at least 3e-4 of the distance to the end, which leaves the integrals'
@@ -222,7 +224,7 @@ inline float3 edge_integral(device const Patch &p, constant Tables &tables, int 
     if (LAYER == DLPN)
         k5 = float2(k3.x * b2 * (rr * rr + rr * r1 + r1 * r1) / (3 * r1 * r1 * rr * rr),
                     i3 * (0.5f * (b2 / (r1 * r1) + b2 / (rr * rr)) + (i3 * b2) * (i3 * b2) / 6));
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < NG; ++i) {
         const float tau = (tables.t[i] - t0) + tables.t_lo[i] - a0, q = tau * tau + b2, w = w1[i] * sqrt(r2[i] / q) / q;
         k3 -= w * float2(tau, 1);
         k5 -= (w * (b2 / q)) * float2(tau, 1);
@@ -230,16 +232,16 @@ inline float3 edge_integral(device const Patch &p, constant Tables &tables, int 
     k3.y *= b;
     k5.y *= b;
 
-    float3 c[8];
+    float3 c[NG];
     recenter(p, e, x, t0, c);
     const float2 z(a0, b), at(whole, b);
     Complex3 rho, d;
     horner(c, z, rho.re, rho.im, d.re, d.im);
     rho.re /= b;
     rho.im /= b;
-    float4 vr = power[14], vi = 0, gr = 0, gi = 0;
-    float2 s(power[15].x, 0);
-    for (int i = 6; i >= 0; --i) {
+    float4 vr = power[2 * NG - 2], vi = 0, gr = 0, gi = 0;
+    float2 s(power[2 * NG - 1].x, 0);
+    for (int i = NG - 2; i >= 0; --i) {
         if (LAYER == DLPN) {
             const float4 g = gr * at.x - gi * at.y + vr;
             gi = gr * at.y + gi * at.x + vi;
@@ -263,8 +265,8 @@ inline float3 edge_integral(device const Patch &p, constant Tables &tables, int 
     sum += imag_of(cmul(k, ra), q) + imag_of(cmul(k, cdot(a, q)), rho) - imag_of(cmul(k, cdot(a, u)), f) -
            imag_of(cmul(k, cdot(a, f)), u);
     // M = -6 (r.a) (r.q) r over b^3 and M' over b^2.
-    Complex3 bend = {42 * c[7], 0};
-    for (int i = 6; i >= 2; --i) {
+    Complex3 bend = {float((NG - 1) * (NG - 2)) * c[NG - 1], 0};
+    for (int i = NG - 2; i >= 2; --i) {
         const float3 v = bend.re * z.x - bend.im * z.y + float(i * (i - 1)) * c[i];
         bend.im = bend.re * z.y + bend.im * z.x;
         bend.re = v;
@@ -278,6 +280,7 @@ inline float3 edge_integral(device const Patch &p, constant Tables &tables, int 
     return sum + imag_of(k5 + float2(0.5f * k3.x, 0), m) + imag_of(0.5f * float2(k3.y, -k3.x), dm);
 }
 
+#if ORDER == 8
 // A target's sum in the patch's frame, from what fit_density leaves in g.
 template <class G>
 inline Sum pair_sum(device const Patch &p, constant Tables &tables, G g, Point t, float3 a, device const float *w1,
@@ -323,5 +326,6 @@ kernel void translate_edge_integrand8(device const Patch *patches [[buffer(0)]],
     values[id] = pair_sum(p, tables, fits + FIT * patch, t, TRACTION ? to_axes(p, normal[id]) : t.hi, w1 + NE * id, angle[id],
                           roots + 9 * id).re;
 }
+#endif
 #endif
 #endif

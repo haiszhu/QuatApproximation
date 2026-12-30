@@ -121,24 +121,31 @@ template int translate<RRQ8_FAMILY>(int,int,const long long*,const double*,const
 }
 
 #if RRQ8_FAMILY==1
+namespace qa4 {                                        // order 4, in steps_vr4.cu
+int build_fit(int,int,const void*,const float*,void*);
+int translate_edges(int,int,const long long*,const double*,const double*,const unsigned*,const void*,const void*,const void*,const void*,void*);
+}
 // 0, -3 where there is no code yet, or -7 if CUDA cannot start the kernel. frame, the weights, omega and uc are the arrays of the
 // steps before, sigma the densities to fit, and tx, start and tnx those of copy-in.
-extern "C" int qa8_gpu_build_fit_r64(const int *ikernel,const int *nv,const int *npatches,const rrq8::Group *frame,const float *sigma,double *fit)
+extern "C" int qa8_gpu_build_fit_r64(const int *ikernel,const int *nv,const int *npatches,const void *frame,const float *sigma,double *fit)
 {
     if(*nv==RRQ16_NODES) return qa16_gpu_build_fit_r64(fit);
-    if(*nv!=RRQ8_NODES || !rrq8::known(*ikernel)) return -3;
+    if((*nv!=RRQ8_NODES && *nv!=RRQ4_NODES) || !rrq8::known(*ikernel)) return -3;
     if(!*npatches) return 0;
+    if(*nv==RRQ4_NODES) return qa4::build_fit(*ikernel,*npatches,frame,sigma,fit);
     const auto run=lp8::stokes(*ikernel) ? qa8::build_fit<3>:lp8::helmholtz(*ikernel) ? qa8::build_fit<2>:qa8::build_fit<1>;
-    return run(*ikernel,*npatches,frame,sigma,fit);
+    return run(*ikernel,*npatches,static_cast<const rrq8::Group*>(frame),sigma,fit);
 }
 extern "C" int qa8_gpu_translate_edge_integrand_r64(const int *ikernel,const int *nv,const int *npatches,const int64_t *m,const long long *start,
-    const double *tx,const unsigned *group,const rrq8::Group *frame,const double *fit,const line8::Weights<double> *weights,
+    const double *tx,const unsigned *group,const void *frame,const double *fit,const void *weights,
     const double *omega,double *uc,const double *tnx)
 {
     if(*nv==RRQ16_NODES) return qa16_gpu_translate_edge_integrand_r64(uc);
-    if(*nv!=RRQ8_NODES || !rrq8::known(*ikernel)) return -3;
+    if((*nv!=RRQ8_NODES && *nv!=RRQ4_NODES) || !rrq8::known(*ikernel)) return -3;
     if(!*m) return 0;
+    if(*nv==RRQ4_NODES) return qa4::translate_edges(*ikernel,*npatches,start,tx,tnx,group,frame,fit,weights,omega,uc);
     const auto run=lp8::stokes(*ikernel) ? qa8::translate<3>:lp8::helmholtz(*ikernel) ? qa8::translate<2>:qa8::translate<1>;
-    return run(*ikernel,*npatches,start,tx,tnx,group,frame,fit,weights,omega,uc);
+    return run(*ikernel,*npatches,start,tx,tnx,group,static_cast<const rrq8::Group*>(frame),fit,static_cast<const line8::Weights<double>*>(weights),
+        omega,uc);
 }
 #endif

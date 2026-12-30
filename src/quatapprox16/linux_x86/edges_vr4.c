@@ -36,85 +36,106 @@ INLINE v4 inverse_sqrt(v4 a)
     return y*MA(MA(MA(MA(ALL(35./128), h, ALL(5./16)), h, ALL(3./8)), h, ALL(1./2)), h, ALL(1));
 }
 
-/* The edges and up to eight functions on them, cubics in u: by power of u, and at the GL5 nodes and those of the panels' rule. */
-enum { MOST = GL5 + PANEL_DLPN };
+/* The edges, of degree 7, and up to eight functions on them, cubics in u: by power of u, and at the GL8 nodes and those of the
+ * panels' rule. rr has the powers of the square of s without its constant term. */
+enum { MOST = GL8 + PANEL_DLPN };
 typedef struct {
     int panel;
-    double s[3][4][4], f[3][4][8], x[3][MOST][4], tau[3][MOST][4], least[3][MOST], fn[3][MOST][8];
+    double s[3][8][4], rr[3][15], f[3][4][8], x[3][MOST][4], tau[3][MOST][4], least[3][MOST], fn[3][MOST][8];
 } edges4;
 /* The functions v(by,12) at the 12 nodes, or for v = 0 the four that are 1 at one node of every edge. */
-static void edges_at(const double *tgl, const double *sxbd, int panel, int nf, const double *v, int by, edges4 *p)
+static void edges_at(const double *tgl, const double *sxbd, const double *dsxbd, int panel, int nf, const double *v, int by, edges4 *p)
 {
     const double *up = panel == PANEL ? gl6_u : gl8_u;
     p->panel = panel;
+    memset(p->rr, 0, sizeof p->rr);
     for (int e = 0; e < 3; ++e) {
-        v4 s[4], f[4][2];
+        v4 s[8], f[4][2];
+        for (int i = 0; i < 8; ++i) {
+            double a[4] = {0};
+            for (int k = 0; k < 4; ++k) for (int c = 0; c < 3; ++c)
+                a[c] += hermite[k][i]*sxbd[3*(4*e + k) + c] + hermite[4 + k][i]*dsxbd[3*(4*e + k) + c];
+            memcpy(p->s[e][i], a, sizeof a);
+            s[i] = LOAD(a);
+            for (int k = 1; k <= i; ++k) p->rr[e][i + k] += (k < i ? 2 : 1)*(a[0]*p->s[e][k][0] + a[1]*p->s[e][k][1] + a[2]*p->s[e][k][2]);
+        }
         for (int i = 0; i < 4; ++i) {
-            double a[4] = {0}, b[8] = {0};
+            double b[8] = {0};
             for (int k = 0; k < 4; ++k) {
-                for (int c = 0; c < 3; ++c) a[c] += cubic[k][i]*sxbd[3*(4*e + k) + c];
                 if (v) for (int c = 0; c < nf; ++c) b[c] += cubic[k][i]*v[by*(4*e + k) + c];
                 else b[k] = cubic[k][i];
             }
-            memcpy(p->s[e][i], a, sizeof a); memcpy(p->f[e][i], b, sizeof b);
-            s[i] = LOAD(a); f[i][0] = LOAD(b); f[i][1] = LOAD(b + 4);
+            memcpy(p->f[e][i], b, sizeof b);
+            f[i][0] = LOAD(b); f[i][1] = LOAD(b + 4);
         }
-        for (int k = 0; k < GL5 + panel; ++k) {
-            const v4 u = ALL(k < GL5 ? tgl[k] : up[k - GL5]), t = MA(MA(3*s[3], u, 2*s[2]), u, s[1]), tt = t*t;
-            _mm256_storeu_pd(p->x[e][k], MA(MA(MA(s[3], u, s[2]), u, s[1]), u, s[0]));
+        for (int k = 0; k < GL8 + panel; ++k) {
+            const v4 u = ALL(k < GL8 ? tgl[k] : up[k - GL8]);
+            v4 x = s[7], t = ALL(0);
+            for (int i = 6; i >= 0; --i) { t = MA(t, u, x); x = MA(x, u, s[i]); }
+            const v4 tt = t*t;
+            _mm256_storeu_pd(p->x[e][k], x);
             _mm256_storeu_pd(p->tau[e][k], t);
-            p->least[e][k] = 1e-26*(tt[0] + tt[1] + tt[2]);     /* a target on the node counts as 1e-13 away, as its root does */
+            p->least[e][k] = 1e-26*(tt[0] + tt[1] + tt[2]);     /* a target on the node counts as 1e-13 away */
             for (int h = 0; h < 2; ++h) _mm256_storeu_pd(p->fn[e][k] + 4*h, MA(MA(MA(f[3][h], u, f[2][h]), u, f[1][h]), u, f[0][h]));
         }
     }
 }
 
-/* An edge at the roots z of four targets: r, t = dr/du, s2 = dt/du, h = r.t/(i Im z), g = 1/(Im z h^(3/2)). */
-typedef struct { c4 u[3], du[2], r[3], t[3], h, g; v4 ib; } root4;
-INLINE c4 cubic_at(const root4 *o, const double (*q)[4], int by, int c)
+/* An edge at the roots z of four targets: r, t = dr/du, s2 = dt/du, h = R^2/((u-z)(u-conj z)), hp = dh/du,
+ * g = 1/(Im z h^(3/2)). */
+typedef struct { c4 u[3], du[2], r[3], t[3], s2[3], h, hp, g; v4 ib; } root4;
+/* function c of edge e there */
+INLINE c4 cubic_at(const root4 *o, const edges4 *p, int e, int c)
 {
-#define Q(i) ALL(((const double *)q)[by*(i) + c])
+#define Q(i) ALL(p->f[e][i][c])
     return (c4){MA(o->u[2].re, Q(3), MA(o->u[1].re, Q(2), MA(o->u[0].re, Q(1), Q(0)))), MA(o->u[2].im, Q(3), MA(o->u[1].im, Q(2), o->u[0].im*Q(1)))};
 }
-INLINE c4 slope_at(const root4 *o, const double (*q)[4], int by, int c)
+INLINE c4 slope_at(const root4 *o, const edges4 *p, int e, int c)
 {
     return (c4){MA(o->du[1].re, Q(3), MA(o->du[0].re, Q(2), Q(1))), MA(o->du[1].im, Q(3), o->du[0].im*Q(2))};
 #undef Q
 }
-#define FUNCTION(p, e, c) (const double (*)[4])(p)->f[e], 8, c
 INLINE void root_at(const edges4 *p, int e, const v4 *x, c4 z, root4 *o)
 {
     o->u[0] = z; o->u[1] = mul(z, z); o->u[2] = mul(o->u[1], z);
     o->du[0] = add(z, z); o->du[1] = times(o->u[1], ALL(3));
-    v4 re[3], im[3];
+    const v4 none = ALL(0), a2 = 2*z.re, zz = MA(z.re, z.re, z.im*z.im);
+    v4 re[3], im[3], r0[3];
     UNROLL for (int c = 0; c < 3; ++c) {
-        const c4 r = cubic_at(o, p->s[e], 4, c);
-        o->t[c] = slope_at(o, p->s[e], 4, c);
+        c4 r = {ALL(p->s[e][7][c]), none}, t = {none, none}, s2 = t;
+        UNROLL for (int i = 6; i >= 0; --i) { s2 = more(t, s2, z); t = more(r, t, z); r = mul(r, z); r.re += p->s[e][i][c]; }
+        r0[c] = ALL(p->s[e][0][c]) - x[c];
         re[c] = r.re - x[c]; im[c] = r.im;
+        o->t[c] = t; o->s2[c] = add(s2, s2);
     }
     /* Restore r(z).r(z) = 0. */
     const v4 yy = dot3(im, im), along = dot3(re, im)/yy;
     UNROLL for (int c = 0; c < 3; ++c) re[c] = NMA(along, im[c], re[c]);
-    const v4 scale = _mm256_sqrt_pd(yy/dot3(re, re));
+    const v4 scale = _mm256_sqrt_pd(yy/_mm256_max_pd(dot3(re, re), 1e-32*yy));
     UNROLL for (int c = 0; c < 3; ++c) o->r[c] = (c4){re[c]*scale, im[c]};
     o->ib = 1/z.im;
-    const c4 rt = dot(o->r, o->t);
-    o->h = (c4){rt.im*o->ib, -rt.re*o->ib};
+    /* h and hp from the quotient of the polynomials, by powers from the highest on. r.t/(i Im z) is the same h, but in line
+     * with an edge Im z is 1e-15 and it divides rounding. */
+    v4 q1 = none, q2 = none;
+    c4 h = {none, none}, hp = h;
+    UNROLL for (int n = 12; n >= 0; --n) {
+        v4 q = MA(a2, q1, NMA(zz, q2, ALL(p->rr[e][n + 2])));
+        if (n < 6) UNROLL for (int c = 0; c < 3; ++c) q = MA(r0[c], ALL(2*p->s[e][n + 2][c]), q);
+        q2 = q1; q1 = q;
+        hp = more(h, hp, z); h = mul(h, z); h.re += q;
+    }
+    o->h = h; o->hp = hp;
     const c4 h3 = mul(o->h, root_of(o->h));
     const v4 size = o->ib/MA(h3.re, h3.re, h3.im*h3.im);
     o->g = (c4){h3.re*size, -h3.im*size};
 }
 /* The remainder of 3/2 int F/R^5 du is Im(k0 F(z) + k1 F'(z)); c3 and c5 are linepot16's remainders. */
-INLINE void fifth(const edges4 *p, int e, const root4 *o, c4 c3, c4 c5, c4 *s2, c4 *k0, c4 *k1)
+INLINE void fifth(const root4 *o, c4 c3, c4 c5, c4 *k0, c4 *k1)
 {
     const v4 half = o->ib*0.5, hh = 1.5/MA(o->h.re, o->h.re, o->h.im*o->h.im);
     const c4 eta = {c3.im*half, -c3.re*half}, over_h = {o->h.re*hh, -o->h.im*hh};
-    UNROLL for (int c = 0; c < 3; ++c) {
-        const v4 q = ALL(6*p->s[e][3][c]);
-        s2[c] = (c4){MA(q, o->u[0].re, ALL(2*p->s[e][2][c])), q*o->u[0].im};
-    }
-    const c4 d = sub(add(dot(o->t, o->t), dot(o->r, s2)), o->h), hp = {d.im*half, -d.re*half}, g5 = mul(o->g, over_h);
-    c4 k = sub(c5, times(mul(mul(eta, hp), over_h), ALL(5./3)));
+    const c4 g5 = mul(o->g, over_h);
+    c4 k = sub(c5, times(mul(mul(eta, o->hp), over_h), ALL(5./3)));
     k.re = NMA(eta.im, o->ib, k.re);
     *k0 = mul(k, g5);
     *k1 = mul(eta, g5);
@@ -187,12 +208,12 @@ INLINE void at_node(const int kind, const int nf, const edges4 *p, int e, int k,
 INLINE void at_root(const int kind, const int nf, const edges4 *p, int e, const v4 *a, const root4 *o, c4 c3, c4 c5, v4 *sum)
 {
     const c4 k3 = mul(c3, o->g), *r = o->r, *t = o->t;
-    c4 c[3], s2[3], cp[3], k0, k1;
+    c4 c[3], cp[3], k0, k1;
     cross(r, t, c);
-    if (kind == HESS || kind == DLPN) { fifth(p, e, o, c3, c5, s2, &k0, &k1); cross(r, s2, cp); }
+    if (kind == HESS || kind == DLPN) { fifth(o, c3, c5, &k0, &k1); cross(r, o->s2, cp); }
     if (kind == GRAD) {
         UNROLL for (int l = 0; l < nf; ++l) {
-            const c4 k = mul(k3, cubic_at(o, FUNCTION(p, e, l)));
+            const c4 k = mul(k3, cubic_at(o, p, e, l));
             UNROLL for (int i = 0; i < 3; ++i) sum[3*l + i] = mul_im(k, c[i]);
         }
     } else if (kind == HESS) {
@@ -205,7 +226,7 @@ INLINE void at_root(const int kind, const int nf, const edges4 *p, int e, const 
             d[q] = mul(k1, F);
         }
         UNROLL for (int l = 0; l < nf; ++l) {
-            const c4 f = cubic_at(o, FUNCTION(p, e, l)), df = slope_at(o, FUNCTION(p, e, l));
+            const c4 f = cubic_at(o, p, e, l), df = slope_at(o, p, e, l);
             UNROLL for (int i = 0; i < 11; ++i) sum[11*l + i] = mul_im(w[i], f);
             UNROLL for (int q = 0; q < 5; ++q) sum[11*l + 6 + q] += mul_im(d[q], df);
         }
@@ -235,14 +256,14 @@ INLINE void at_root(const int kind, const int nf, const edges4 *p, int e, const 
             UNROLL for (int i = 0; i < 3; ++i) { w[at + i] = times(mul(k, r[i]), ALL(-1)); w[at + 3 + i] = mul(k, c[i]); }
         }
         UNROLL for (int l = 0; l < 4; ++l) {
-            const c4 f = cubic_at(o, FUNCTION(p, e, l)), df = slope_at(o, FUNCTION(p, e, l));
+            const c4 f = cubic_at(o, p, e, l), df = slope_at(o, p, e, l);
             UNROLL for (int i = 0; i < ns; ++i) sum[ns*l + i] = mul_im(w[i], f);
             if (kind == DLPN) UNROLL for (int i = 0; i < 9; ++i) sum[ns*l + i] += mul_im(d[i], df);
         }
     } else {
         c4 f[5];
         const int nv = parts(kind);
-        UNROLL for (int i = 0; i < nv; ++i) f[i] = cubic_at(o, FUNCTION(p, e, i));
+        UNROLL for (int i = 0; i < nv; ++i) f[i] = cubic_at(o, p, e, i);
         if (kind == DLP) {
             const c4 s = mul(k3, dot(r, f));
             UNROLL for (int i = 0; i < 3; ++i) sum[i] = -mul_im(s, c[i]);
@@ -256,7 +277,7 @@ INLINE void at_root(const int kind, const int nf, const edges4 *p, int e, const 
         }
         /* with q = t x f, r.q = c.f, whose slope is c'.f + c.f'; k0 and k1 become those of -6/R^5 */
         c4 q[3], df[3];
-        UNROLL for (int i = 0; i < 3; ++i) df[i] = slope_at(o, FUNCTION(p, e, i));
+        UNROLL for (int i = 0; i < 3; ++i) df[i] = slope_at(o, p, e, i);
         cross(t, f, q);
         k0 = times(k0, ALL(-4)); k1 = times(k1, ALL(-4));
         const c4 rq = dot(c, f), arq = mul(ar, rq), two = add(s, s), kt = mul(k1, arq), kac = mul(k3, rdot(a, c));
@@ -319,11 +340,11 @@ INLINE void high_sums(const int kind, const int nf, const edges4 *p, int64_t j0,
         for (int i = 0; i < nn; i += 4) {
             LANES(near, nn)
             for (int l = lanes; l < 4; ++l) at[i + l] = at[i + lanes - 1];
-            const double *const q[4] = {w->w1 + GL5*at[i], w->w1 + GL5*at[i + 1], w->w1 + GL5*at[i + 2], w->w1 + GL5*at[i + 3]};
-            v4 w1[GL5];
-            columns(GL5, q, w1);
+            const double *const q[4] = {w->w1 + GL8*at[i], w->w1 + GL8*at[i + 1], w->w1 + GL8*at[i + 2], w->w1 + GL8*at[i + 3]};
+            v4 w1[GL8];
+            columns(GL8, q, w1);
             UNROLL for (int k = 0; k < SUMS; ++k) sum[k] = ALL(0);
-            UNROLL for (int k = 0; k < GL5; ++k) {
+            UNROLL for (int k = 0; k < GL8; ++k) {
                 v4 r[3];
                 UNROLL for (int c = 0; c < 3; ++c) r[c] = ALL(p->x[e][k][c]) - x[c];
                 const v4 y = inverse_sqrt(_mm256_max_pd(dot3(r, r), ALL(p->least[e][k]))), y2 = y*y, v3 = w1[k]*y*y2;
@@ -350,8 +371,8 @@ INLINE void high_sums(const int kind, const int nf, const edges4 *p, int64_t j0,
             UNROLL for (int k = 0; k < SUMS; ++k) sum[k] = ALL(0);
             UNROLL for (int k = 0; k < np; ++k) {
                 v4 r[3];
-                UNROLL for (int c = 0; c < 3; ++c) r[c] = ALL(p->x[e][GL5 + k][c]) - x[c];
-                at_node(kind, nf, p, e, GL5 + k, a, r, v[0][k], twice ? v[1][k] : v[0][k], sum);
+                UNROLL for (int c = 0; c < 3; ++c) r[c] = ALL(p->x[e][GL8 + k][c]) - x[c];
+                at_node(kind, nf, p, e, GL8 + k, a, r, v[0][k], twice ? v[1][k] : v[0][k], sum);
             }
             add_rows(ns, sum, lanes, id, out, ld);
         }
@@ -433,7 +454,7 @@ INLINE void gradient(const int nc, int64_t m, const double *tx, const double *sx
         turned(dsxbd, &b, 3, df, g, de + 3*k);
         if (w->depth) at_nodes(4, &b, f + N*k, phi[k]);
     }
-    if (w->depth) edges_at(tgl, sxbd, PANEL, 1, nc == 1 ? phi[0] : 0, 1, &p);
+    if (w->depth) edges_at(tgl, sxbd, dsxbd, PANEL, 1, nc == 1 ? phi[0] : 0, 1, &p);
     for (int64_t j0 = 0; j0 < m; j0 += CHUNK) {
         const int n = m - j0 < CHUNK ? (int)(m - j0) : CHUNK;
         if (w->depth) high_sums(GRAD, nf, &p, j0, n, tx, 0, w, high, ld, by);
@@ -503,7 +524,7 @@ INLINE void hessian(const int nc, int64_t m, const double *tx, const double *sxb
             for (int l = 0; l < NB; ++l) de[q][k][l] = 0.5*(turn[i][j][l] + turn[j][i][l]);
         }
     }
-    edges_at(tgl, sxbd, PANEL, 0, 0, 0, &p);
+    edges_at(tgl, sxbd, dsxbd, PANEL, 0, 0, 0, &p);
     for (int64_t j0 = 0; j0 < m; j0 += CHUNK) {
         const int n = m - j0 < CHUNK ? (int)(m - j0) : CHUNK;
         high_sums(HESS, 4, &p, j0, n, tx, 0, w, high, LD, 44);
@@ -730,7 +751,7 @@ INLINE void stokes(const int ikernel, const int one, int64_t m, const double *tx
     const int by = one ? 0 : 12*np, ld = one ? 4 : 36*np;
     double sums[one ? CHUNK*4 : CHUNK*180];
     edges4 p;
-    if (high) edges_at(tgl, sxbd, kind == DLPN ? PANEL_DLPN : PANEL, np, one ? v : 0, 5, &p);
+    if (high) edges_at(tgl, sxbd, dsxbd, kind == DLPN ? PANEL_DLPN : PANEL, np, one ? v : 0, 5, &p);
     for (int64_t j0 = 0; j0 < m; j0 += CHUNK) {
         const int n = m - j0 < CHUNK ? (int)(m - j0) : CHUNK;
         if (high) high_sums(kind, nf, &p, j0, n, tx, tnx, w, sums, ld, by);
@@ -889,7 +910,7 @@ INLINE void blocks(const int ikernel, int64_t m, const double *tx, const double 
     const double (*px)[NS] = t->p.x, (*n)[NS] = t->p.n;
     double sums[CHUNK*180];
     edges4 p;
-    if (high) edges_at(tgl, sxbd, kind == DLPN ? PANEL_DLPN : PANEL, 0, 0, 0, &p);
+    if (high) edges_at(tgl, sxbd, dsxbd, kind == DLPN ? PANEL_DLPN : PANEL, 0, 0, 0, &p);
     for (int64_t j0 = 0; j0 < m; j0 += CHUNK) {
         const int nt = m - j0 < CHUNK ? (int)(m - j0) : CHUNK;
         if (high) high_sums(kind, 4, &p, j0, nt, tx, tnx, w, sums, ld, 12*np);
