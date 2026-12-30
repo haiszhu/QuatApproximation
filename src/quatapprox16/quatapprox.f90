@@ -1445,7 +1445,7 @@ contains
     block
       real(real64) :: v1(12,m), rows(m,nsource,4)
 
-      call edge_weights(m,tx,sxbd,tgl,w1,v1,moments=moments)
+      call edge_weights(m,tx,sxbd,dsxbd,tgl,w1,v1,moments=moments)
       call quaternion_rows(m,tx,sxbd,dsxbd,v1,omega,rows)
       do j=1,m
         do n=1,nc
@@ -1504,7 +1504,7 @@ contains
     block
       real(real64) :: v1(12,m), rows(m,nsource,4), q(4)
 
-      call edge_weights(m,tx,sxbd,tgl,w1,v1,moments=moments)
+      call edge_weights(m,tx,sxbd,dsxbd,tgl,w1,v1,moments=moments)
       call quaternion_rows(m,tx,sxbd,dsxbd,v1,omega,rows)
       grad=0
       do j=1,m
@@ -1571,7 +1571,7 @@ contains
     block
       real(real64) :: v1(12,m), row(nbasis)
 
-      call edge_weights(m,tx,sxbd,tgl,w1,v1,moments=moments)
+      call edge_weights(m,tx,sxbd,dsxbd,tgl,w1,v1,moments=moments)
       do j=1,m
         call harmonic_rows(tx(:,j),sxbd,dsxbd,v1(:,j),omega(j),row)
         pot(:,j)=matmul(row,c)
@@ -1611,9 +1611,9 @@ contains
       real(real64) :: dc(nbasis,nc,3), phi(nc,12), dphi(3,nc,12), h(nbasis)
 
       if (present(correction)) then
-        call edge_weights(m,tx,sxbd,tgl,w1,v1,rfc,troot,correction,v3,moments=moments)
+        call edge_weights(m,tx,sxbd,dsxbd,tgl,w1,v1,rfc,troot,correction,v3,moments=moments)
       else
-        call edge_weights(m,tx,sxbd,tgl,w1,v1,moments=moments)
+        call edge_weights(m,tx,sxbd,dsxbd,tgl,w1,v1,moments=moments)
         v3=0
       end if
       call harmonic_gradient(nc,c,dc)
@@ -1669,7 +1669,7 @@ contains
       real(real64) :: dc(nbasis,nc,3), ddc(nbasis,nc,3,3), phi(nc,12), dphi(3,nc,12), tphi(3,nc,12), ddphi(3,3,nc,12)
       real(real64) :: h(nbasis)
 
-      call edge_weights(m,tx,sxbd,tgl,w1,v1,rfc,troot,correction,v3,vr,v5,moments)
+      call edge_weights(m,tx,sxbd,dsxbd,tgl,w1,v1,rfc,troot,correction,v3,vr,v5,moments)
       call harmonic_gradient(nc,c,dc)
       do a=1,3
         call harmonic_gradient(nc,dc(:,:,a),ddc(:,:,:,a))
@@ -1850,7 +1850,7 @@ contains
     block
       real(real64) :: v1(nb,m), row(nbasis), b(0:3)
 
-      call edge_weights(m,tx,sxbd,tgl,w1,v1,moments=moments)
+      call edge_weights(m,tx,sxbd,dsxbd,tgl,w1,v1,moments=moments)
       do j=1,m
         if (ikernel == QA4_STO3DSLP .or. ikernel == QA4_STO3DDLP) then
           b=[1._real64,tx(:,j)]
@@ -1867,11 +1867,11 @@ contains
       end do
       select case (ikernel)
       case (QA4_STO3DDLP)
-        call edge_sums(1,m,tx,sxbd,nc,v,tgl,rfc,troot,depth,correction,w1,u,moments=moments)
+        call edge_sums(1,m,tx,sxbd,dsxbd,nc,v,tgl,rfc,troot,depth,correction,w1,u,moments=moments)
       case (QA4_STO3DSLPN)
-        call edge_sums(2,m,tx,sxbd,nc,v,tgl,rfc,troot,depth,correction,w1,u,tnx,moments)
+        call edge_sums(2,m,tx,sxbd,dsxbd,nc,v,tgl,rfc,troot,depth,correction,w1,u,tnx,moments)
       case (QA4_STO3DDLPN)
-        call edge_sums(3,m,tx,sxbd,nc,v,tgl,rfc,troot,depth,correction,w1,u,tnx,moments)
+        call edge_sums(3,m,tx,sxbd,dsxbd,nc,v,tgl,rfc,troot,depth,correction,w1,u,tnx,moments)
       end select
     end block
   end subroutine
@@ -2255,7 +2255,7 @@ contains
     logical :: slp,slpn
     integer :: e,i,k,l,m,n,p
 
-    if (device/=0) then                                      ! the GPU: frame has the edges too. No code yet: order 4
+    if (device/=0) then                                      ! the GPU: frame has the edges too
       info=qa8_gpu_build_fit_r64(ikernel,nv,npatches,frame,f,fit,ref%gpu)
       return
     end if
@@ -2270,6 +2270,15 @@ contains
     end if
     do p=1,npatches
       rot(:,1)=frame(1:3,p); rot(:,2)=frame(4:6,p); rot(:,3)=frame(7:9,p); origin=frame(10:12,p); alpha=frame(13,p)
+      do i=1,nv
+        y=sx(:,i,p)-origin
+        sxt(:,i)=alpha*(rot(:,1)*y(1)+rot(:,2)*y(2)+rot(:,3)*y(3))
+      end do
+      if (nv==10.and.ikernel==1) then                        ! the nodes alone
+        if (nf==1) call qa4_lap3ddlp_build_fit_r64(sxt,f(1,:,1,p),fit(1,p))
+        if (nf>1) call qa_lap3ddlp_build_fit_map_r64(sxt,fit(1,p))
+        cycle
+      end if
       ! The area vector int y x dy/2 of the closed edge, times 2, tells on which side of the patch the normals are.
       area=0
       do e=1,3
@@ -2281,8 +2290,7 @@ contains
       end do
       orientation=sign(1._real64,dot_product(area,sum(snx(:,:,p),dim=2)))
       do i=1,nv
-        y=sx(:,i,p)-origin; dy=snx(:,i,p)
-        sxt(:,i)=alpha*(rot(:,1)*y(1)+rot(:,2)*y(2)+rot(:,3)*y(3))
+        dy=snx(:,i,p)
         normal(:,i)=orientation*(rot(:,1)*dy(1)+rot(:,2)*dy(2)+rot(:,3)*dy(3))
       end do
       do e=1,3
@@ -2411,10 +2419,7 @@ contains
           call qa_lap3ddlp_build_fit_r64(int(nf,int64),sxt,ref%fit_order,q,fit(1,p),info)
         end if
       case default
-        if (ikernel==1) then
-          if (nf==1) call qa4_lap3ddlp_build_fit_r64(sxt,f(1,:,1,p),fit(1,p))
-          if (nf>1) call qa_lap3ddlp_build_fit_map_r64(sxt,fit(1,p))
-        else if (ikernel==2) then
+        if (ikernel==2) then
           if (nf==1) then
             do i=1,nv
               ft(:,i)=-f(1,i,1,p)*normal(:,i)
@@ -2890,7 +2895,7 @@ contains
   ! parts. Only the DLPn and DLPnn keep higher powers, and where rfc is 4 these take the remainders in correction.
   ! For the matrix, map=.true.: the fits are those of qa_build_fit_map_r64, and density i of uc is 1 at one node.
   subroutine qa_translate_edge_integrand_r64(ikernel,ref,device,npatches,local_start,m,tx,group,frame,qhat,nr,edge,deriv,nd,nf, &
-      fit,rfc,troot,weff1,weff3,weff5,correction,omega,nc,uc,info,tnx,map)
+      fit,rfc,troot,weff1,weff3,weff5,correction,nmoment,moments,omega,nc,uc,info,tnx,map,nclose,near_ids,tswap,wswap)
     use iso_c_binding, only: c_int
     use linepot_lap3d_edge_weights_mod, only: linepot_lap3ddlp_line_weights_r64, linepot_lap3ddlpnn_edge_weights_r64, &
          linepot8_lap3ddlpn_edge_weights_r64, linepot_sto3ddlp_edge_weights_r64, linepot_sto3dslpn_edge_weights_r64, &
@@ -2910,46 +2915,48 @@ contains
     complex(real64), intent(in) :: troot(3,m)
     real(real64), intent(in) :: weff1(ref%ng,3,m),weff3(ref%ng,3,m),weff5(ref%ng,3,m)
     complex(real64), intent(in) :: correction(ref%ncorr,3,m)
-    real(real64), intent(in) :: omega(m)
+    integer, intent(in) :: nmoment
+    real(real64), intent(in) :: moments(nmoment,3,m),omega(m)
     integer, intent(in) :: nc
     real(real64), intent(inout) :: uc(nc,nf,m)
-    integer, intent(out) :: info
+    integer, intent(inout) :: info
     real(real64), intent(in), optional :: tnx(3,m)
     logical, intent(in), optional :: map
-    integer, parameter :: batch=256,batch4=64                ! targets at once, and at order 4
+    integer(int64), optional, intent(inout) :: nclose(npatches),near_ids(m)
+    ! Order 4: the swaps of step 5 as they are, in place of troot and weff1.
+    complex(real64), optional, target, intent(in) :: tswap(3,m)
+    real(real64), optional, target, intent(in) :: wswap(8,3,m)
+    integer, parameter :: batch=256,large=2048               ! targets at once, as in steps 5 and 6. Large: order 16 of Laplace
     integer, parameter :: laplace(13)=[1,2,3,4,5, 1,3,2,4, 0,0,0,0]        ! 1 DLP, 2 SLPn, 3 SLP, 4 DLPn, 5 DLPnn, 0 Stokes
     integer, parameter :: orders(13)=[0,0,0,1,2, 0,0,0,1, 1,0,1,2]         ! 1 with 1/R^3, 2 also with 1/R^5
     real(real64), parameter :: pi=acos(-1._real64),tiny_r=1.e-60_real64
     real(real64) :: rot(3,3),origin(3),alpha,orientation,local_edge(3,48),local_deriv(3,48)
-    real(real64), allocatable :: txc(:,:),txt(:,:),tnt(:,:)                                  ! a batch of targets
+    real(real64), allocatable :: txc(:,:),txt(:,:),tnt(:,:)  ! a batch of targets. Not on the stack: MATLAB's threads have 512 kB
+    integer(int64), allocatable :: ids(:)
     logical :: single,matrix
-    integer(int64) :: j,k,mt
+    integer(int64) :: at,j,k,mt
     integer :: e,i,l,nt,p,layer,order,most
     real(real64) :: area(3),y(3),dy(3)
     real(real64), allocatable :: edge_basis(:,:),line_basis(:,:,:),values(:,:)               ! order 16
     complex(real64), allocatable :: grad(:,:,:),h(:,:)
 
-    if (device/=0) then                                      ! the GPU. No code yet: order 4, and the matrix
+    if (device/=0) then                                      ! the GPU. No code yet: the matrix
       info=-3
       if (.not.present(map)) info=qa8_gpu_translate_edge_integrand_r64(ikernel,ref%nv,npatches,m,local_start,tx,group,frame,fit,rfc, &
           omega,uc,tnx,ref%gpu,troot,weff1,weff3)
       return
     end if
+    info=-1
+    if ((present(nclose).neqv.present(near_ids)).or.(present(tswap).neqv.present(wswap))) return
     info=0
     layer=laplace(ikernel); order=orders(ikernel)
     single=any(ikernel==[2,3,7,8,11,12])                     ! the single layers, which do not turn with the normals
     matrix=present(map)
-    ! The targets of a batch. Order 16 of Laplace takes all near targets of a patch at once.
     most=batch
     if (ref%nv==136.and.ikernel==11) most=120
-    if (ref%nv==10) most=batch4
-    most=int(min(m,int(most,int64)))
-    if (ref%nv==136.and.ikernel<6.and.nf==1) then
-      do p=1,npatches
-        most=max(most,count(group(local_start(p):local_start(p+1)-1)>=3))
-      end do
-    end if
-    allocate(txc(3,most+1),txt(3,most),tnt(3,most+1))
+    if (ref%nv==136.and.ikernel<6.and.nf==1) most=large
+    most=int(min(int(most,int64),m))
+    allocate(txc(3,most),txt(3,most),tnt(3,most),ids(most+1))
     do p=1,npatches
       rot(:,1)=frame(1:3,p); rot(:,2)=frame(4:6,p); rot(:,3)=frame(7:9,p); origin=frame(10:12,p); alpha=frame(13,p)
       ! The area vector int y x dy/2 of the closed edge, times 2, tells on which side of the patch the normals are.
@@ -2969,30 +2976,34 @@ contains
           local_deriv(:,(e-1)*ref%nroot+i)=alpha*(rot(:,1)*dy(1)+rot(:,2)*dy(2)+rot(:,3)*dy(3))
         end do
       end do
+      if (present(nclose)) nclose(p)=0
       j=local_start(p); k=j                                  ! k: where the next near target goes
       do
         nt=0
         do while (j<local_start(p+1).and.nt<most)
-          txc(:,nt+1)=tx(:,j)                                ! it stays if it is near
-          if (ikernel>=12) tnt(:,nt+1)=tnx(:,j)
+          ids(nt+1)=j                                        ! it stays if it is near
           nt=nt+merge(1,0,group(j)>=3)
           j=j+1
         end do
         if (nt==0) exit
+        if (present(near_ids)) then
+          near_ids(k:k+nt-1)=ids(:nt); nclose(p)=k+nt-local_start(p)
+        end if
         do i=1,nt
+          txc(:,i)=tx(:,ids(i))
           y=txc(:,i)-origin
           txt(:,i)=alpha*(rot(:,1)*y(1)+rot(:,2)*y(2)+rot(:,3)*y(3))
         end do
         if (ikernel>=12) then
           do i=1,nt
-            y=tnt(:,i)
+            y=tnx(:,ids(i))
             tnt(:,i)=rot(:,1)*y(1)+rot(:,2)*y(2)+rot(:,3)*y(3)
           end do
         end if
-        mt=nt
+        mt=nt; at=k
         associate(rfc=>rfc(:,k:k+nt-1),troot=>troot(:,k:k+nt-1),weff1=>weff1(:,:,k:k+nt-1),weff3=>weff3(:,:,k:k+nt-1), &
             weff5=>weff5(:,:,k:k+nt-1),correction=>correction(:,:,k:k+nt-1),omega=>omega(k:k+nt-1),uc=>uc(:,:,k:k+nt-1), &
-            edge=>edge(:,:,:,p),deriv=>deriv(:,:,:,p))
+            integrals=>moments(:,:,k:k+nt-1),edge=>edge(:,:,:,p),deriv=>deriv(:,:,:,p))
         select case (ref%nv)
         case (136)
           if (k==local_start(p)) then
@@ -3025,7 +3036,8 @@ contains
             do k=1,nt
               do e=1,3
                 do i=1,16
-                  r=max(tiny_r,norm2(edge(:,i,e)-txc(:,k)))
+                  y=edge(:,i,e)-txc(:,k)
+                  r=max(tiny_r,sqrt(y(1)**2+y(2)**2+y(3)**2))      ! norm2 is not vector code
                   w1(i,e,k)=weff1(i,e,k)*r
                   if (order>0.or.ikernel==11) w3(i,e,k)=weff3(i,e,k)*r**3
                   if (order>1) w5(i,e,k)=weff5(i,e,k)*r**5
@@ -3220,41 +3232,44 @@ contains
             if (.not.single) uc=orientation*uc
           end block order8
         case default
-          ! Order 4: from the integrals of t^k over R^p in the frame's lengths where rfc is 0 to 3. The pairs with rfc=4 come one after
-          ! the other, edge by edge, with the weights w_1 = weff_1 R and only the integrals of t^k/R.
+          ! Order 4: scale the moments from step 6 to the frame's lengths. Swaps need the packed
+          ! roots, remainders and weights w1 = weff1 R only for the higher powers.
           order4: block
-            real(real64) :: w1(5,3*batch4),moments(4+merge(8,6,ikernel==13)*order,3,nt),factor
-            real(real64) :: x(5,3),speed(5),power(4,5),r(5),w(5)
-            complex(real64) :: z(3*batch4),c(2*3*batch4)     ! c(order,l) of pair l
-            integer :: i,k,l,q,np
+            real(real64), allocatable, target :: scaled(:)
+            real(real64) :: factor,x(8,3),r(8)
+            real(real64), allocatable, target :: packed(:,:)
+            complex(real64), allocatable, target :: roots(:)
+            complex(real64) :: c(2*3*batch)                  ! c(order,l) of pair l
+            real(real64), pointer, contiguous :: moments(:,:,:),w1(:,:)
+            complex(real64), pointer, contiguous :: z(:)
+            integer :: k,l,np
 
-            np=merge(8,6,ikernel==13)
-            do q=1,4
-              power(q,:)=ref%tgl**(q-1)
-            end do
-            l=0
-            do e=1,3
-              do i=1,5
-                x(i,:)=edge(:,ref%swap+i,e); speed(i)=1.e-13_real64*norm2(deriv(:,ref%swap+i,e))
+            allocate(scaled(3*nmoment*nt)); moments(1:nmoment,1:3,1:nt)=>scaled
+            moments(:4,:,:)=integrals(:4,:,:)*(1/alpha)
+            if (order>0) then
+              np=merge(8,6,ikernel==13)
+              moments(5:4+np,:,:)=integrals(5:4+np,:,:)*(1/alpha**3)
+              if (order>1) moments(5+np:,:,:)=integrals(5+np:,:,:)*(1/alpha**5)
+            end if
+            if (present(tswap)) then
+              w1(1:8,1:3*nt)=>wswap(:,:,at:at+nt-1); z(1:3*nt)=>tswap(:,at:at+nt-1)
+              do l=0,merge(3*nt,0,order>0)-1
+                c(order*l+1:order*(l+1))=correction(:order,mod(l,3)+1,l/3+1)
               end do
-              do k=1,nt
-                if (rfc(e,k)<4) then
-                  moments(:4,e,k)=weff1(:4,e,k)/alpha
-                  if (order>0) moments(5:4+np,e,k)=weff3(:np,e,k)/alpha**3
-                  if (order>1) moments(5+np:4+2*np,e,k)=weff5(:np,e,k)/alpha**5
-                  cycle
-                end if
-                l=l+1
-                z(l)=troot(e,k)
-                do q=1,order
-                  c(order*(l-1)+q)=correction(q,e,k)
+            else
+              allocate(packed(8,3*nt),roots(3*nt)); w1=>packed; z=>roots
+              l=0
+              do e=1,3
+                x=transpose(edge(:,ref%swap+1:ref%swap+8,e))
+                do k=1,nt
+                  if (rfc(e,k)<4) cycle
+                  l=l+1
+                  z(l)=troot(e,k); c(order*(l-1)+1:order*l)=correction(:order,e,k)
+                  r=sqrt((x(:,1)-txc(1,k))**2+(x(:,2)-txc(2,k))**2+(x(:,3)-txc(3,k))**2)
+                  w1(:,l)=weff1(:,e,k)*(r+tiny_r)
                 end do
-                r=sqrt((x(:,1)-txc(1,k))**2+(x(:,2)-txc(2,k))**2+(x(:,3)-txc(3,k))**2)
-                w1(:,l)=weff1(:5,e,k)*(r+tiny_r)
-                w=w1(:,l)/(alpha*merge(r,speed,r>speed))    ! a target on the node counts as 1e-13 away, as its root does
-                moments(:4,e,k)=w(1)*power(:,1)+w(2)*power(:,2)+w(3)*power(:,3)+w(4)*power(:,4)+w(5)*power(:,5)
               end do
-            end do
+            end if
             factor=1/(4*pi)
             select case (ikernel)
             case (1)
@@ -3359,6 +3374,9 @@ contains
           dz=dz+ell(k)*dsxbd(:,k,e)
           hz=hz+ell(k)*(sum(r*r)/dist2(k))
         end do
+        ! Restore r(z).r(z)=0.
+        r=real(rz,real64)-aimag(rz)*(sum(real(rz,real64)*aimag(rz))/sum(aimag(rz)**2))
+        rz=cmplx(r*sqrt(sum(aimag(rz)**2)/max(sum(r*r),1.0e-32_real64*sum(aimag(rz)**2))),aimag(rz),real64)
         ! The remainder of 1/R^3 for the fits, and for the edge terms below.
         moment=correction(1,e,j)/(hz*sqrt(hz))/aimag(z)
         proj=rz*(sum(rz*dz)*moment)
@@ -3538,6 +3556,9 @@ contains
           dz=dz+ell(i)*dsxbd(:,i,e)
           hz=hz+ell(i)*(sum(r*r)/dist2(i))
         end do
+        ! Restore r(z).r(z)=0.
+        r=real(rz,real64)-aimag(rz)*(sum(real(rz,real64)*aimag(rz))/sum(aimag(rz)**2))
+        rz=cmplx(r*sqrt(sum(aimag(rz)**2)/max(sum(r*r),1.0e-32_real64*sum(aimag(rz)**2))),aimag(rz),real64)
         moment=correction(1,e,j)/(hz*sqrt(hz))/aimag(z)
         proj=rz*(sum(rz*dz)*moment)
         do i=1,3
@@ -3759,7 +3780,7 @@ contains
   ! Step 7 of the matrix: the same as rows. Column k of near is target k's block, its components for one density after the other,
   ! which are 1 at one node, and for Stokes in one direction.
   subroutine qa_edge_translate_r64(ikernel,ref,device,npatches,local_start,m,tx,group,frame,qhat,nr,edge,deriv,nin, &
-      fit,rfc,troot,weff1,weff3,weff5,correction,omega,nc,near,info,tnx)
+      fit,rfc,troot,weff1,weff3,weff5,correction,nmoment,moments,omega,nc,near,info,tnx,nclose,near_ids,tswap,wswap)
     integer, intent(in) :: ikernel
     type(qa_tables), intent(in) :: ref
     integer, intent(in) :: device,npatches
@@ -3775,12 +3796,17 @@ contains
     complex(real64), intent(in) :: troot(3,m)
     real(real64), intent(in) :: weff1(ref%ng,3,m),weff3(ref%ng,3,m),weff5(ref%ng,3,m)
     complex(real64), intent(in) :: correction(ref%ncorr,3,m)
-    real(real64), intent(in) :: omega(m)
+    integer, intent(in) :: nmoment
+    real(real64), intent(in) :: moments(nmoment,3,m),omega(m)
     integer, intent(in) :: nc
     real(real64), intent(inout) :: near(nc*ref%nd(ikernel)*ref%nv,m)
-    integer, intent(out) :: info
+    integer, intent(inout) :: info
+    integer(int64), optional, intent(inout) :: nclose(npatches),near_ids(m)
+    complex(real64), optional, intent(in) :: tswap(3,m)
+    real(real64), optional, intent(in) :: wswap(8,3,m)
     real(real64), intent(in), optional :: tnx(3,m)
     call qa_translate_edge_integrand_r64(ikernel,ref,device,npatches,local_start,m,tx,group,frame,qhat,nr,edge,deriv, &
-         ref%nd(ikernel),ref%nd(ikernel)*ref%nv,fit,rfc,troot,weff1,weff3,weff5,correction,omega,nc,near,info,tnx,map=.true.)
+         ref%nd(ikernel),ref%nd(ikernel)*ref%nv,fit,rfc,troot,weff1,weff3,weff5,correction,nmoment,moments,omega,nc,near,info,tnx, &
+         map=.true.,nclose=nclose,near_ids=near_ids,tswap=tswap,wswap=wswap)
   end subroutine
 end module

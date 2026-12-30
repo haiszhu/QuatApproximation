@@ -158,8 +158,8 @@ module qa4_lap3d_mod
   ! z=0 with zero slope (degree 0:4, terms 1:15), then with zero value and
   ! slope x^i y^j (degree 0:3, terms 16:25). Term (i+j)(i+j+1)/2+j+1 of each.
   integer, parameter :: nbasis=25, neven=15
-  ! Nodes per edge of the SSQ weights: GL5.
-  integer, parameter :: nedge=5
+  ! Nodes per edge of the SSQ weights: GL8.
+  integer, parameter :: nedge=8
   ! The edge nodes that complete the fit's ten node values.
   integer, parameter :: qa4_lap3d_fit_nodes(5)=[1,2,3,4,12]
   ! Moments of 1/R^3 and 1/R^5 on the edges' uniform levels, and GL nodes for them.
@@ -484,30 +484,30 @@ contains
   ! and for G/|t-z|^5
   !   Im((K5-Im(eta)/Im(z)) G(z)+eta G'(z))/Im(z), eta=K3/(2i Im(z)),
   ! with G=N H^(-p/2) for the numerator N and H=R^2/|t-z|^2. The edge is the
-  ! cubic through sxbd, so all is exact at z: R^2=(t-z)(t-conjg(z))H gives
+  ! cubic through sxbd and z the root of the degree-7 edge next to it, so R^2 is
+  ! made 0 at z. R^2=(t-z)(t-conjg(z))H gives
   ! H(z)=r.tau/(i Im(z)) and H'(z)=(tau.tau+r.r''-H)/(2i Im(z)).
   ! With moments the pairs with rfc < 4 take their integrals of t^k/R^3 and
   ! t^k/R^5 as weights at the GL6 nodes, exact for degree 5, and the others
   ! find w1, troot and correction one after the other, edge by edge.
-  subroutine edge_weights(m, tx, sxbd, tgl, w1, v1, rfc, troot, correction, v3, vr, v5, moments)
+  subroutine edge_weights(m, tx, sxbd, dsxbd, tgl, w1, v1, rfc, troot, correction, v3, vr, v5, moments)
     integer, parameter :: g=4, first(5)=[1,1,1,2,2], second(5)=[1,2,3,2,3]
     integer(int64), intent(in) :: m
-    real(real64), intent(in) :: tx(3,m), sxbd(3,g,3), tgl(nedge), w1(nedge,3,m)
+    real(real64), intent(in) :: tx(3,m), sxbd(3,g,3), dsxbd(3,g,3), tgl(nedge), w1(nedge,3,m)
     real(real64), intent(out) :: v1(3*g,m)
     integer(int64), intent(in), optional :: rfc(3,m)
     complex(real64), intent(in), optional :: troot(3,m), correction(:,:,:)
     real(real64), intent(out), optional :: v3(3,3*g,m), vr(3,3*g,m), v5(5,3*g,m)
     real(real64), intent(in), optional, contiguous :: moments(:,:,:)
-    real(real64) :: s(3,0:g-1,3), r(3), tau(3), c(3), r2, beta, w, x(3), y(3), mono(0:g-1,g), scale
+    real(real64) :: s(3,0:7,3), rr(0:14,3), r(3), tau(3), c(3), r2, beta, w, x(3), y(3), mono(0:g-1,g), hermite(0:7,8)
     real(real64) :: s1(0:g-1), s3(3,0:g-1), sr(3,0:g-1), s5(5,0:g-1), power(0:g-1)
     complex(real64) :: z, h, hp, rz(3), tz(3), az(3), cz(3), cp(3), k3, k5(0:1), eta, f(5), fp(5), pz(0:g-1), dz(0:g-1)
-    real(real64) :: t6(npanel), lagrange(npanel,npanel), t, wr3, wr5
+    real(real64) :: t6(npanel), lagrange(npanel,npanel), t, wr3, wr5, q(0:14)
     logical :: swap, panel
     integer(int64) :: j, at, next(3)
     integer :: e, i, k, ie, ij
 
-    ! mono(i,k): coefficient of t^i in the cubic that is 1 at GL4 node k.
-    call gl4_monomials(mono)
+    call gl4_monomials(mono,hermite)
     if (present(moments)) then
       do j=1,m
         v1(:,j)=reshape(matmul(transpose(mono),moments(:g,:,j)),[3*g])
@@ -517,7 +517,11 @@ contains
       next=[(1+count(rfc(:e-1,:)==4,kind=int64),e=1,3)]
     end if
     do e=1,3
-      s(:,:,e)=matmul(sxbd(:,:,e),transpose(mono))
+      s(:,:,e)=matmul(sxbd(:,:,e),transpose(hermite(:,:4)))+matmul(dsxbd(:,:,e),transpose(hermite(:,5:)))
+      rr(:,e)=0
+      do i=1,7
+        rr(i+1:i+7,e)=rr(i+1:i+7,e)+matmul(s(:,i,e),s(:,1:,e))
+      end do
     end do
     do j=1,m
       do e=1,3
@@ -545,13 +549,18 @@ contains
             t=tgl(k)
           end if
           power=t**[(i,i=0,g-1)]
-          r=(s(:,0,e)-tx(:,j))+t*(s(:,1,e)+t*(s(:,2,e)+t*s(:,3,e)))
-          tau=s(:,1,e)+t*(2*s(:,2,e)+t*(3*s(:,3,e)))
+          r=0
+          tau=0
+          do i=7,0,-1
+            tau=tau*t+r
+            r=r*t+s(:,i,e)
+          end do
+          r=r-tx(:,j)
           if (panel) then
             wr3=sum(lagrange(:,k)*moments(5:4+npanel,e,j))
             if (present(v5)) wr5=sum(lagrange(:,k)*moments(5+npanel:,e,j))
           else
-            ! A target on the node counts as 1e-13 away, as its root does.
+            ! A target on the node counts as 1e-13 away.
             r2=max(sum(r**2),1.0e-26_real64*sum(tau**2))
             w=w1(k,ie,ij)/sqrt(r2)
             s1=s1+w*power
@@ -572,14 +581,31 @@ contains
         if (swap.and.present(v3)) then
           z=troot(ie,ij)
           beta=aimag(z)
-          rz=(s(:,0,e)-tx(:,j))+z*(s(:,1,e)+z*(s(:,2,e)+z*s(:,3,e)))
-          tz=s(:,1,e)+z*(2*s(:,2,e)+z*(3*s(:,3,e)))
+          rz=0
+          tz=0
+          az=0
+          do i=7,0,-1
+            az=az*z+2*tz
+            tz=tz*z+rz
+            rz=rz*z+s(:,i,e)
+          end do
+          rz=rz-tx(:,j)
           ! Restore r(z).r(z)=0.
           x=real(rz,real64)
           y=aimag(rz)
           x=x-y*(sum(x*y)/sum(y*y))
-          rz=cmplx(x*sqrt(sum(y*y)/sum(x*x)),y,real64)
-          h=sum(rz*tz)/cmplx(0,beta,real64)
+          rz=cmplx(x*sqrt(sum(y*y)/max(sum(x*x),1.0e-32_real64*sum(y*y))),y,real64)
+          ! H=R^2/((t-z)(t-conjg(z))) as the quotient q of the polynomials, and H' at z. r.r'/(i beta) is the same H, but
+          ! in line with an edge beta is 1e-15 and it divides rounding.
+          q=0
+          h=0
+          hp=0
+          do i=12,0,-1
+            q(i)=rr(i+2,e)+2*real(z,real64)*q(i+1)-(real(z,real64)**2+beta**2)*q(i+2)
+            if (i<6) q(i)=q(i)+2*sum((s(:,0,e)-tx(:,j))*s(:,i+2,e))
+            hp=hp*z+h
+            h=h*z+q(i)
+          end do
           cz=wedge(rz,tz)
           pz=z**[(i,i=0,g-1)]
           k3=correction(1,ie,ij)/(beta*h*sqrt(h))
@@ -588,8 +614,6 @@ contains
             sr(:,i)=sr(:,i)+aimag(pz(i)*(k3*rz))
           end do
           if (present(v5)) then
-            az=2*s(:,2,e)+z*(6*s(:,3,e))
-            hp=(sum(tz*tz)+sum(rz*az)-h)/cmplx(0,2*beta,real64)
             cp=wedge(rz,az)
             dz=[(0.0_real64,0.0_real64),(1.0_real64,0.0_real64),2*z,3*z*z]
             eta=correction(1,ie,ij)/cmplx(0,2*beta,real64)
@@ -609,24 +633,33 @@ contains
       end do
     end do
   contains
-    subroutine gl4_monomials(p)
-      real(real64), intent(out) :: p(0:3,4)
-      real(real64) :: t(4), o(3)
-      integer :: k
-      t(3)=sqrt((3-2*sqrt(1.2_real64))/7)
-      t(4)=sqrt((3+2*sqrt(1.2_real64))/7)
-      t(1:2)=-t([4,3])
-      do k=1,4
-        o=pack(t,[(i/=k,i=1,4)])
-        scale=1/product(t(k)-o)
-        p(:,k)=scale*[-product(o),o(1)*o(2)+o(1)*o(3)+o(2)*o(3),-sum(o),1.0_real64]
-      end do
-    end subroutine
     pure function wedge(u, v) result(w)
       complex(real64), intent(in) :: u(3), v(3)
       complex(real64) :: w(3)
       w=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
     end function
+  end subroutine
+
+  ! p(i,k): coefficient of t^i in the cubic that is 1 at GL4 node k. h(i,k) and h(i,4+k): that in the polynomial of
+  ! degree 7 whose value, or slope, is 1 at node k, all other values and slopes there 0. They give the edge.
+  subroutine gl4_monomials(p, h)
+    real(real64), intent(inout) :: p(0:3,4), h(0:7,8)
+    real(real64) :: t(4), o(3)
+    integer :: i, k
+    t(3)=sqrt((3-2*sqrt(1.2_real64))/7)
+    t(4)=sqrt((3+2*sqrt(1.2_real64))/7)
+    t(1:2)=-t([4,3])
+    h=0
+    do k=1,4
+      o=pack(t,[(i/=k,i=1,4)])
+      p(:,k)=[-product(o),o(1)*o(2)+o(1)*o(3)+o(2)*o(3),-sum(o),1.0_real64]/product(t(k)-o)
+      do i=0,3
+        h(i:i+3,k)=h(i:i+3,k)+p(i,k)*p(:,k)
+        h(i+1:i+4,4+k)=h(i+1:i+4,4+k)+p(i,k)*p(:,k)
+      end do
+      h(:,4+k)=h(:,4+k)-t(k)*h(:,k)
+      h(:,k)=h(:,k)-2*(p(1,k)+t(k)*(2*p(2,k)+t(k)*3*p(3,k)))*h(:,4+k)
+    end do
   end subroutine
 
   ! The Gauss-Legendre nodes t, and in lagrange(:,l) the coefficients of t^k,
@@ -1137,13 +1170,13 @@ end module
 ! The steps of qa_sto3d_build_fit_r64 and qa_sto3d_translate_edge_integrand_r64 at order 4.
 module qa4_sto3d_mod
   use, intrinsic :: iso_fortran_env, only: real64, int64, int32
-  use qa4_lap3d_mod, only: harmonic_basis, harmonic_gradient, panel_nodes, npanel, cross, qa4_lap3d_fit_nodes
+  use qa4_lap3d_mod, only: harmonic_basis, harmonic_gradient, gl4_monomials, panel_nodes, npanel, cross, qa4_lap3d_fit_nodes
   implicit none
   public
   ! The kernels, rrq4_mod's numbers.
   integer, parameter :: QA4_STO3DDLP=10, QA4_STO3DSLP=11, QA4_STO3DSLPN=12, QA4_STO3DDLPN=13
 
-  integer, parameter :: nsource=10, nbasis=25, nedge=5, nb=12
+  integer, parameter :: nsource=10, nbasis=25, nedge=8, nb=12
   ! The DLPn's moments of 1/R^3 and 1/R^5 on the uniform levels, as npanel.
   integer, parameter :: npanel_dlpn=8
 
@@ -1243,31 +1276,28 @@ contains
   ! edges and the values v are cubics in u; with a nonreal root z of R^2 the
   ! weights w1 serve every power and the remainders at z complete them, as in
   ! edge_weights, and so do the moments.
-  subroutine edge_sums(ikernel, m, tx, sxbd, nc, v, tgl, rfc, troot, depth, correction, w1, u, tnx, moments)
+  subroutine edge_sums(ikernel, m, tx, sxbd, dsxbd, nc, v, tgl, rfc, troot, depth, correction, w1, u, tnx, moments)
     integer, intent(in) :: ikernel, nc, depth
     integer(int64), intent(in) :: m, rfc(3,m)
-    real(real64), intent(in) :: tx(3,m), sxbd(3,4,3), v(5,4,3,nc), tgl(nedge), w1(nedge,3,m)
+    real(real64), intent(in) :: tx(3,m), sxbd(3,4,3), dsxbd(3,4,3), v(5,4,3,nc), tgl(nedge), w1(nedge,3,m)
     complex(real64), intent(in) :: troot(3,m), correction(depth,3,m)
     real(real64), intent(inout) :: u(3,nc,m)
     real(real64), intent(in), optional :: tnx(3,m), moments(4+merge(npanel_dlpn,npanel,depth==2)*depth,3,m)
     real(real64) :: tp(merge(npanel_dlpn,npanel,depth==2)), lagrange(size(tp),size(tp)), wr3, wr5
-    real(real64) :: mono(0:3,4), t(4), o(3), s(3,0:3,3), vm(5,0:3,3,nc), a(3), x(3), y(3), beta, r2
+    real(real64) :: mono(0:3,4), hermite(0:7,8), s(3,0:7,3), rr(0:14,3), vm(5,0:3,3,nc), a(3), x(3), y(3), beta, r2, q(0:14)
     complex(real64) :: z, r(3), tau(3), curve(3), val(5), slope(5), n3(3), n5(3), d5(3), h, hp, k3, k5(0:1), eta
     logical :: swap, panel
     integer(int64) :: j, at, next(3)
     integer :: i, k, l, ie, ij, np
 
     np=size(tp)
-    ! mono(i,k): coefficient of u^i in the cubic that is 1 at GL4 node k.
-    t(3)=sqrt((3-2*sqrt(1.2_real64))/7)
-    t(4)=sqrt((3+2*sqrt(1.2_real64))/7)
-    t(1:2)=-t([4,3])
-    do k=1,4
-      o=pack(t,[(i/=k,i=1,4)])
-      mono(:,k)=[-product(o),o(1)*o(2)+o(1)*o(3)+o(2)*o(3),-sum(o),1.0_real64]/product(t(k)-o)
-    end do
+    call gl4_monomials(mono,hermite)
     do l=1,3
-      s(:,:,l)=matmul(sxbd(:,:,l),transpose(mono))
+      s(:,:,l)=matmul(sxbd(:,:,l),transpose(hermite(:,:4)))+matmul(dsxbd(:,:,l),transpose(hermite(:,5:)))
+      rr(:,l)=0
+      do i=1,7
+        rr(i+1:i+7,l)=rr(i+1:i+7,l)+matmul(s(:,i,l),s(:,1:,l))
+      end do
       do k=1,nc
         vm(:,:,l,k)=matmul(v(:,:,l,k),transpose(mono))
       end do
@@ -1297,9 +1327,14 @@ contains
           else
             z=tgl(i)
           end if
-          r=((s(:,3,l)*z+s(:,2,l))*z+s(:,1,l))*z+(s(:,0,l)-tx(:,j))
-          tau=(3*s(:,3,l)*z+2*s(:,2,l))*z+s(:,1,l)
-          ! A target on the node counts as 1e-13 away, as its root does.
+          r=0
+          tau=0
+          do k=7,0,-1
+            tau=tau*z+r
+            r=r*z+s(:,k,l)
+          end do
+          r=r-tx(:,j)
+          ! A target on the node counts as 1e-13 away.
           r2=max(sum(real(r,real64)**2),1.0e-26_real64*sum(real(tau,real64)**2))
           if (panel) then
             wr3=sum(lagrange(:,i)*moments(5:4+np,l,j))
@@ -1319,18 +1354,32 @@ contains
         if (.not.swap) cycle
         z=troot(ie,ij)
         beta=aimag(z)
-        r=((s(:,3,l)*z+s(:,2,l))*z+s(:,1,l))*z+(s(:,0,l)-tx(:,j))
-        tau=(3*s(:,3,l)*z+2*s(:,2,l))*z+s(:,1,l)
-        curve=6*s(:,3,l)*z+2*s(:,2,l)
+        r=0
+        tau=0
+        curve=0
+        do i=7,0,-1
+          curve=curve*z+2*tau
+          tau=tau*z+r
+          r=r*z+s(:,i,l)
+        end do
+        r=r-tx(:,j)
         ! Restore r(z).r(z)=0.
         x=real(r,real64)
         y=aimag(r)
         x=x-y*(sum(x*y)/sum(y*y))
-        r=cmplx(x*sqrt(sum(y*y)/sum(x*x)),y,real64)
-        h=sum(r*tau)/cmplx(0,beta,real64)
+        r=cmplx(x*sqrt(sum(y*y)/max(sum(x*x),1.0e-32_real64*sum(y*y))),y,real64)
+        ! H and H' as in edge_weights
+        q=0
+        h=0
+        hp=0
+        do i=12,0,-1
+          q(i)=rr(i+2,l)+2*real(z,real64)*q(i+1)-(real(z,real64)**2+beta**2)*q(i+2)
+          if (i<6) q(i)=q(i)+2*sum((s(:,0,l)-tx(:,j))*s(:,i+2,l))
+          hp=hp*z+h
+          h=h*z+q(i)
+        end do
         k3=correction(1,ie,ij)/(beta*h*sqrt(h))
         if (ikernel == 3) then
-          hp=(sum(tau*tau)+sum(r*curve)-h)/cmplx(0,2*beta,real64)
           eta=correction(1,ie,ij)/cmplx(0,2*beta,real64)
           k5(1)=eta/(beta*h*h*sqrt(h))
           k5(0)=(correction(2,ie,ij)-aimag(eta)/beta-2.5_real64*eta*hp/h)/(beta*h*h*sqrt(h))

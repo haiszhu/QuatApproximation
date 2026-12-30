@@ -65,6 +65,9 @@ int qa4_sto3d_edge_translate(int32_t ikernel, int64_t m, const double *tx, const
 enum { EDGE_CHUNK = 64 };
 static pthread_once_t edge_once_r64 = PTHREAD_ONCE_INIT;
 static float64x2_t cubic_r64[4][2];         /* u^0:1 and u^2:3 of the cubic that is 1 at a GL4 node */
+/* By powers of u, the polynomials of degree 7 whose value, k < 4, or slope is 1 at a GL4 node, all other values and
+ * slopes there 0: they give the edge. */
+static double hermite_r64[8][8];
 /* The nodes +-u of the panels' GL rule, GL6 or for the Stokes DLPn GL8, and the
  * even and odd powers of the polynomial that is 1 at one of the positive ones and
  * 0 at the others, by powers. */
@@ -151,6 +154,10 @@ static inline void make_edge_tables_r64(void)
         double c4[4];
         for (int c = 0; c < 4; ++c) c4[c] = inverse[4*c + k];
         cubic_r64[k][0] = vld1q_f64(c4); cubic_r64[k][1] = vld1q_f64(c4 + 2);
+        double *h = hermite_r64[k], *g = hermite_r64[4 + k];
+        const double slope = c4[1] + t[k]*(2*c4[2] + t[k]*3*c4[3]);
+        for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) { h[i + j] += c4[i]*c4[j]; g[i + j + 1] += c4[i]*c4[j]; }
+        for (int i = 0; i < 8; ++i) { g[i] -= t[k]*h[i]; h[i] -= 2*slope*g[i]; }
     }
     make_panel_rule_r64(NP_R64, &panel_gl6_r64);
     make_panel_rule_r64(NP_DLPN_R64, &panel_gl8_r64);
@@ -192,11 +199,12 @@ static inline __attribute__((always_inline)) void edge_cubic_r64(const float64x2
                                                  cubic_r64[2][k], hi, 0), cubic_r64[3][k], hi, 1);
 }
 
-/* The edges at the GL5 nodes, then at those of the panels' rule. */
-enum { NQ_R64 = 5, NN_R64 = NQ_R64 + NP_DLPN_R64, NF_R64 = 7 };
+/* The edges at the GL8 nodes, then at those of the panels' rule. */
+enum { NQ_R64 = 8, NN_R64 = NQ_R64 + NP_DLPN_R64, NF_R64 = 7 };
 typedef struct {
     double u[NN_R64][4];                /* powers of the nodes */
-    double s[3][3][4];                  /* the edges by axis, cubics in u */
+    double s[3][3][8];                  /* the edges by axis, of degree 7 in u */
+    double rr[3][15];                   /* the square of s without its constant term */
     double x[3][NN_R64][3], tau[3][NN_R64][3], least[3][NN_R64];
     double f[3][NF_R64][4], fnode[3][NN_R64][NF_R64];   /* phi, grad phi and tau x grad phi */
 } ssq_edges_r64;
@@ -220,33 +228,35 @@ typedef struct {
 } ssq_weights_r64;
 
 /* nf functions v by their values at the 12 nodes; panels is 0, 6 or 8. */
-static inline void ssq_edges_at(const double *tgl, const double *sxbd, int nf, const float64x2_t (*v)[6], int panels, ssq_edges_r64 *p)
+static inline void ssq_edges_at(const double *tgl, const double *sxbd, const double *dsxbd, int nf, const float64x2_t (*v)[6], int panels, ssq_edges_r64 *p)
 {
-    float64x2_t s[3][6];
     const int nodes = NQ_R64 + panels, half = panels/2;
     const double *up = panels == NP_DLPN_R64 ? panel_gl8_r64.u : panel_gl6_r64.u;
     for (int k = 0; k < nodes; ++k) {
         const double t = k < NQ_R64 ? tgl[k] : k < NQ_R64 + half ? up[k - NQ_R64] : -up[k - NQ_R64 - half];
         p->u[k][0] = 1; p->u[k][1] = t; p->u[k][2] = t*t; p->u[k][3] = p->u[k][2]*t;
     }
-    for (int i = 0; i < 6; ++i) {
-        const float64x2x3_t a = vld3q_f64(sxbd + 6*i);
-        for (int c = 0; c < 3; ++c) s[c][i] = a.val[c];
-    }
+    memset(p->s, 0, sizeof p->s); memset(p->rr, 0, sizeof p->rr);
     for (int e = 0; e < 3; ++e) {
         float64x2_t a[2];
-        for (int c = 0; c < 3; ++c) { edge_cubic_r64(s[c], e, a); memcpy(p->s[e][c], a, sizeof a); }
+        for (int c = 0; c < 3; ++c) {
+            double *q = p->s[e][c];
+            for (int k = 0; k < 4; ++k)
+                for (int i = 0; i < 8; ++i) q[i] += hermite_r64[k][i]*sxbd[3*(4*e + k) + c] + hermite_r64[4 + k][i]*dsxbd[3*(4*e + k) + c];
+            for (int i = 1; i < 8; ++i) for (int k = 1; k < 8; ++k) p->rr[e][i + k] += q[i]*q[k];
+        }
         for (int c = 0; c < nf; ++c) { edge_cubic_r64(v[c], e, a); memcpy(p->f[e][c], a, sizeof a); }
         for (int k = 0; k < nodes; ++k) {
             const double *u = p->u[k];
             double tt = 0;
             for (int c = 0; c < 3; ++c) {
                 const double *q = p->s[e][c];
-                p->x[e][k][c] = q[0] + u[1]*(q[1] + u[1]*(q[2] + u[1]*q[3]));
-                p->tau[e][k][c] = q[1] + u[1]*(2*q[2] + u[1]*(3*q[3]));
+                double x = q[7], t = 0;
+                for (int i = 6; i >= 0; --i) { t = t*u[1] + x; x = x*u[1] + q[i]; }
+                p->x[e][k][c] = x; p->tau[e][k][c] = t;
                 tt += p->tau[e][k][c]*p->tau[e][k][c];
             }
-            p->least[e][k] = 1e-26*tt;  /* a target on the node counts as 1e-13 away, as its root does */
+            p->least[e][k] = 1e-26*tt;  /* a target on the node counts as 1e-13 away */
             for (int c = 0; c < nf; ++c) {
                 const double *q = p->f[e][c];
                 p->fnode[e][k][c] = q[0] + u[1]*(q[1] + u[1]*(q[2] + u[1]*q[3]));
@@ -262,6 +272,10 @@ INLINE pair_c64 csub(pair_c64 a, pair_c64 b) { return (pair_c64){vsubq_f64(a.re,
 INLINE pair_c64 cmul(pair_c64 a, pair_c64 b)
 {
     return (pair_c64){vfmsq_f64(vmulq_f64(a.re, b.re), a.im, b.im), FMAD(vmulq_f64(a.re, b.im), a.im, b.re)};
+}
+INLINE pair_c64 cmla(pair_c64 s, pair_c64 a, pair_c64 b)
+{
+    return (pair_c64){vfmsq_f64(FMAD(s.re, a.re, b.re), a.im, b.im), FMAD(FMAD(s.im, a.re, b.im), a.im, b.re)};
 }
 INLINE pair_c64 cscale(pair_c64 a, float64x2_t s) { return (pair_c64){vmulq_f64(a.re, s), vmulq_f64(a.im, s)}; }
 INLINE float64x2_t cmul_im(pair_c64 a, pair_c64 b) { return FMAD(vmulq_f64(a.re, b.im), a.im, b.re); }
@@ -291,9 +305,9 @@ INLINE pair_c64 csqrt2(pair_c64 h)
     return (pair_c64){vbslq_f64(left, v, u), vbslq_f64(vdupq_n_u64(1ull << 63), h.im, vbslq_f64(left, u, v))};
 }
 
-/* The edge at a root pair z: r, t = dr/du, h = r.t/(i beta) and g = 1/(beta h^(3/2));
+/* The edge at a root pair z: r, t = dr/du, s2 = dt/du, h = R^2/((u-z)(u-conj z)), hp = dh/du and g = 1/(beta h^(3/2));
  * u = z, z^2 and z^3, du their slopes from z^2 on. */
-typedef struct { pair_c64 z, u[3], du[2], r[3], t[3], h, g; float64x2_t ib; } ssq_root_r64;
+typedef struct { pair_c64 z, u[3], du[2], r[3], t[3], s2[3], h, hp, g; float64x2_t ib; } ssq_root_r64;
 
 /* a cubic with real coefficients at the root, and its slope */
 INLINE pair_c64 cubic_at(const double *q, const ssq_root_r64 *o)
@@ -316,24 +330,42 @@ INLINE void ssq_root_at(const ssq_edges_r64 *p, int e, const int *id, const int6
     const int a = id[0], b = id[1];
     const double *za = w->troot + 2*at[0], *zb = w->troot + 2*at[1];
     const pair_c64 z = {{za[0], zb[0]}, {za[1], zb[1]}};
-    pair_c64 r[3], t[3];
+    const float64x2_t none = vdupq_n_f64(0), a2 = vmulq_n_f64(z.re, 2), zz = FMAD(vmulq_f64(z.re, z.re), z.im, z.im);
+    pair_c64 r[3];
+    float64x2_t r0[3];
     o->u[0] = z; o->u[1] = cmul(z, z); o->u[2] = cmul(o->u[1], z);
     o->du[0] = cadd(z, z); o->du[1] = cscale(o->u[1], vdupq_n_f64(3));
     UNROLL for (int i = 0; i < 3; ++i) {
-        r[i] = cubic_at(p->s[e][i], o); t[i] = cubic_slope_at(p->s[e][i], o);
-        r[i].re = vsubq_f64(r[i].re, (float64x2_t){tx[3*a + i], tx[3*b + i]});
+        const double *s = p->s[e][i];
+        const float64x2_t x = {tx[3*a + i], tx[3*b + i]};
+        pair_c64 v = {vdupq_n_f64(s[7]), none}, t = {none, none}, s2 = t;
+        UNROLL for (int n = 6; n >= 0; --n) {
+            s2 = cmla(t, s2, z); t = cmla(v, t, z);
+            v = cmla((pair_c64){vdupq_n_f64(s[n]), none}, v, z);
+        }
+        r0[i] = vsubq_f64(vdupq_n_f64(s[0]), x);
+        r[i] = (pair_c64){vsubq_f64(v.re, x), v.im};
+        o->t[i] = t; o->s2[i] = cadd(s2, s2);
     }
     /* Restore r(z).r(z) = 0. */
     float64x2_t xy = vmulq_f64(r[0].re, r[0].im), yy = vmulq_f64(r[0].im, r[0].im), xx = vdupq_n_f64(0);
     UNROLL for (int i = 1; i < 3; ++i) { xy = FMAD(xy, r[i].re, r[i].im); yy = FMAD(yy, r[i].im, r[i].im); }
     const float64x2_t along = vdivq_f64(xy, yy);
     UNROLL for (int i = 0; i < 3; ++i) { r[i].re = vfmsq_f64(r[i].re, along, r[i].im); xx = FMAD(xx, r[i].re, r[i].re); }
-    const float64x2_t scale = vsqrtq_f64(vdivq_f64(yy, xx)), ib = vdivq_f64(vdupq_n_f64(1), z.im);
+    const float64x2_t scale = vsqrtq_f64(vdivq_f64(yy, vmaxq_f64(xx, vmulq_n_f64(yy, 1e-32)))), ib = vdivq_f64(vdupq_n_f64(1), z.im);
     UNROLL for (int i = 0; i < 3; ++i) r[i].re = vmulq_f64(r[i].re, scale);
-    const pair_c64 rt = cdot(r, t);
-    o->z = z; o->ib = ib;
-    o->h = (pair_c64){vmulq_f64(rt.im, ib), vnegq_f64(vmulq_f64(rt.re, ib))};
-    UNROLL for (int i = 0; i < 3; ++i) { o->r[i] = r[i]; o->t[i] = t[i]; }
+    /* h and hp from the quotient of the polynomials, by powers from the highest on. r.t/(i beta) is the same h, but in
+     * line with an edge beta is 1e-15 and it divides rounding. */
+    float64x2_t q1 = none, q2 = none;
+    pair_c64 h = {none, none}, hp = h;
+    UNROLL for (int n = 12; n >= 0; --n) {
+        float64x2_t q = FMAD(vfmsq_f64(vdupq_n_f64(p->rr[e][n + 2]), zz, q2), a2, q1);
+        if (n < 6) UNROLL for (int i = 0; i < 3; ++i) q = vfmaq_n_f64(q, r0[i], 2*p->s[e][i][n + 2]);
+        q2 = q1; q1 = q;
+        hp = cmla(h, hp, z); h = cmla((pair_c64){q, none}, h, z);
+    }
+    o->z = z; o->ib = ib; o->h = h; o->hp = hp;
+    UNROLL for (int i = 0; i < 3; ++i) o->r[i] = r[i];
 }
 
 INLINE void ssq_root_power(ssq_root_r64 *o)
@@ -344,19 +376,14 @@ INLINE void ssq_root_power(ssq_root_r64 *o)
 }
 
 /* The K5 remainder 3/2 int F/R^5 du of F at the root is Im(k0 F(z) + k1 F'(z));
- * s2 is the edge's second derivative there, c3 and c5 linepot16's remainders. */
-INLINE void ssq_fifth_r64(const ssq_edges_r64 *p, int e, const ssq_root_r64 *o, pair_c64 c3, pair_c64 c5, pair_c64 s2[3], pair_c64 *k0, pair_c64 *k1)
+ * c3 and c5 are linepot16's remainders. */
+INLINE void ssq_fifth_r64(const ssq_root_r64 *o, pair_c64 c3, pair_c64 c5, pair_c64 *k0, pair_c64 *k1)
 {
-    const pair_c64 z = o->z, h = o->h;
+    const pair_c64 h = o->h;
     const float64x2_t ib = o->ib, half = vmulq_n_f64(ib, 0.5), hh = vdivq_f64(vdupq_n_f64(1.5), FMAD(vmulq_f64(h.re, h.re), h.im, h.im));
     const pair_c64 eta = {vmulq_f64(c3.im, half), vnegq_f64(vmulq_f64(c3.re, half))}, over_h = {vmulq_f64(h.re, hh), vnegq_f64(vmulq_f64(h.im, hh))};
-    UNROLL for (int i = 0; i < 3; ++i) {
-        const float64x2_t q3 = vdupq_n_f64(6*p->s[e][i][3]);
-        s2[i] = (pair_c64){vfmaq_f64(vdupq_n_f64(2*p->s[e][i][2]), q3, z.re), vmulq_f64(q3, z.im)};
-    }
-    const pair_c64 d = csub(cadd(cdot(o->t, o->t), cdot(o->r, s2)), h), hp = {vmulq_f64(d.im, half), vnegq_f64(vmulq_f64(d.re, half))};
     const pair_c64 g5 = cmul(o->g, over_h);                                 /* 3/2/(beta h^(5/2)) */
-    pair_c64 k = csub(c5, cscale(cmul(cmul(eta, hp), over_h), vdupq_n_f64(5.0/3)));
+    pair_c64 k = csub(c5, cscale(cmul(cmul(eta, o->hp), over_h), vdupq_n_f64(5.0/3)));
     k.re = vfmsq_f64(k.re, eta.im, ib);
     *k0 = cmul(k, g5);
     *k1 = cmul(eta, g5);
@@ -427,11 +454,10 @@ INLINE void ssq_panel_weights(const int np, const double *a, const double *b, fl
     }
 }
 
-/* The weights of two targets at the GL5 nodes. */
+/* The weights of two targets at the GL8 nodes. */
 INLINE void ssq_node_weights(const double *a, const double *b, float64x2_t w[NQ_R64])
 {
-    UNROLL for (int k = 0; k < 4; k += 2) { const float64x2_t x = vld1q_f64(a + k), y = vld1q_f64(b + k); w[k] = vzip1q_f64(x, y); w[k + 1] = vzip2q_f64(x, y); }
-    w[4] = (float64x2_t){a[4], b[4]};
+    UNROLL for (int k = 0; k < NQ_R64; k += 2) { const float64x2_t x = vld1q_f64(a + k), y = vld1q_f64(b + k); w[k] = vzip1q_f64(x, y); w[k + 1] = vzip2q_f64(x, y); }
 }
 
 /* high(k,:) += sum(k) at the targets a and b, or a alone for b = a. */

@@ -32,8 +32,7 @@ __global__ void status_kernel(unsigned count, const int *info, const int *levels
 // A Stokes plan also keeps root(16,slots): the root z, r(z), dy(z) and
 // Im(z)^-1 K3 H(z)^-3/2, with which rrq16_stokes.cu takes its extra edge term.
 // The DLP traction (dn) needs K5 there too and keeps root(32,slots), with r',
-// (r x dy)' and the two factors of its fifth power. A real root keeps its
-// direct w3 in that space, and its slot becomes -2-slot.
+// (r x dy)' and the two factors of its fifth power.
 template<class T,int n,bool fifth,bool dn>
 __global__ void project_swaps(const int *offsets,int *slot,const T *roots,
     const T *gl,const T *wgl,const T *moments,const T *edge,const T *ds,
@@ -52,18 +51,6 @@ __global__ void project_swaps(const int *offsets,int *slot,const T *roots,
         if(id<0) continue;
         const T beta=roots[2*q+1];
         const T a=roots[2*q];
-        if(beta==0) {
-            slot[q]=-1;
-            if constexpr(dn) {
-                slot[q]=-2-id;
-                for(int k=0;k<n;++k) root[size_t(id)*root_size+k]=w3[q*n+k];
-            }
-            // r vanishes at a real root beyond the ends, so the two factors
-            // of r in the Stokes numerators leave 1/R.
-            if(root && fabs(a)>1)
-                for(int k=0;k<n;++k) w3[q*n+k]=w1[q*n+k];
-            continue;
-        }
         // Exact boundary samples are packed in levels of n, 4n, 8n, 16n.
         const size_t first=3*29*n*(3*p+q%3);
         const T *y=edge+first, *d=ds+first, *x=tx+3*(q/3);
@@ -112,7 +99,7 @@ __global__ void project_swaps(const int *offsets,int *slot,const T *roots,
             rz[c].real(rz[c].real()-rz[c].imag()*(ab/bb));
             aa+=rz[c].real()*rz[c].real();
         }
-        if(!(aa>0)) { status[q]=4; continue; }
+        aa=fmax(aa,(sizeof(T)==8 ? T(1e-32):T(1e-14))*bb);
         C rd{};
         #pragma unroll
         for(int c=0;c<3;++c) {

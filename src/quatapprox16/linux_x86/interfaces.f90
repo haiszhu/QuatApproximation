@@ -43,9 +43,8 @@ module qa16_x86_mod
       complex(c_double_complex), intent(inout) :: moments(*)
     end subroutine
 
-    subroutine qa16_x86_dlpn_backward(m,tx,moments,rows,apply) bind(C)
-      import :: c_bool, c_int64_t, c_double, c_double_complex
-      logical(c_bool), optional, intent(in) :: apply
+    subroutine qa16_x86_dlpn_backward(m,tx,moments,rows) bind(C)
+      import :: c_int64_t, c_double, c_double_complex
       integer(c_int64_t), value :: m
       real(c_double), intent(in) :: tx(*)
       complex(c_double_complex), intent(in) :: moments(*)
@@ -81,18 +80,16 @@ module qa16_x86_mod
       real(c_double), intent(out) :: harmonics(*)
     end subroutine
 
-    subroutine qa16_x86_dlp_edge_translate(m,tx,product,low,omega,apply) bind(C)
-      import :: c_bool, c_int64_t, c_double, c_double_complex
-      logical(c_bool), optional, intent(in) :: apply
+    subroutine qa16_x86_dlp_edge_translate(m,tx,product,low,omega) bind(C)
+      import :: c_int64_t, c_double, c_double_complex
       integer(c_int64_t), value :: m
       real(c_double), intent(in) :: tx(*), product(*)
       complex(c_double_complex), intent(in) :: low(*)
       real(c_double), intent(out) :: omega(*)
     end subroutine
 
-    subroutine qa16_x86_slp_edge_translate(m,tx,product,low,alpha,chi,apply) bind(C)
-      import :: c_bool, c_int64_t, c_double, c_double_complex
-      logical(c_bool), optional, intent(in) :: apply
+    subroutine qa16_x86_slp_edge_translate(m,tx,product,low,alpha,chi) bind(C)
+      import :: c_int64_t, c_double, c_double_complex
       integer(c_int64_t), value :: m
       real(c_double), intent(in) :: tx(*), product(*)
       complex(c_double_complex), intent(in) :: low(*)
@@ -407,7 +404,7 @@ contains
     complex(real64), intent(in) :: low(*)
     real(real64), intent(out) :: rows(*)
     logical(c_bool), intent(in), optional :: apply
-    call qa16_x86_dlp_edge_translate(m,tx,product,low,rows,apply)
+    call qa16_x86_dlp_edge_translate(m,tx,product,low,rows)
     info=0
   end function
 
@@ -417,7 +414,7 @@ contains
     complex(real64), intent(in) :: low(*)
     real(real64), intent(out) :: alpha(*), chi(*)
     logical(c_bool), intent(in), optional :: apply
-    call qa16_x86_slp_edge_translate(m,tx,product,low,alpha,chi,apply)
+    call qa16_x86_slp_edge_translate(m,tx,product,low,alpha,chi)
     info=0
   end function
 
@@ -427,7 +424,7 @@ contains
     complex(real64), intent(in) :: moments(*)
     real(real64), intent(out) :: rows(*)
     logical(c_bool), intent(in), optional :: apply
-    call qa16_x86_dlpn_backward(m,tx,moments,rows,apply)
+    call qa16_x86_dlpn_backward(m,tx,moments,rows)
     info=0
   end function
 
